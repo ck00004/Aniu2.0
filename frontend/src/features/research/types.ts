@@ -52,7 +52,7 @@ export interface Regime {
 export interface RegimeHistory {rows:Regime[],validation:{phase:string,count:number,mean:number,positive:number}[]}
 export interface RecordDetail {
   dossiers?: {id:string,action:string,symbol:string,quantity:number,reason:string,evidence_ids:string[],review_refs:string[],status:string}[]
-  tracking?: Record<string,{since:string,days:number,initial?:Idea,latest?:Idea,peak:number|null,trough:number|null,next_check:string,timeline:{run:number,time:string,stance:string,ratio:number|null,volume:number}[]}>
+  tracking?: Record<string,{origin?:{plan:string,run:number,time:string,price:number,remaining:number,reason:string,evidence:string[]}[], held_days?:number,since:string,days:number,initial?:Idea,latest?:Idea,peak:number|null,trough:number|null,next_check:string,timeline:{run:number,time:string,stance:string,ratio:number|null,volume:number}[]}>
   run_id: number, options: Options, model: string, profile: string, answer?: string, plan_id?: string,
   usage: Usage, blocked?: string, plans?: Plan[], revisions?: { revision: number, stage: string, status: string, actions: Plan[] }[],
   execution?: { overall_status: string, trades?: unknown[], cancels?: unknown[], self_selects?: unknown[], missing_required_tools: string[], blocked_actions: {reason:string}[] },
@@ -87,12 +87,12 @@ export interface Journal {
 }
 
 export interface Trial {
-  name:string, cash:number, end:number, net:number, drawdown:number, orders:number, trades:number, frequency:number,
+  rounds:number,name:string, cash:number, end:number, net:number, drawdown:number, orders:number, trades:number, frequency:number,
   cost:number, win_rate:number|null, payoff:number|null, avg_days:number|null, latency_ms?:number, tokens?:number, strategy?:string,
   curve:{time:string,value:number}[], holdings:Record<string,number>, reasons:Record<string,number>,
   fills:{symbol:string,action:string,time:string,qty:number,price:number,cash:number}[]
 }
 export interface Simulation{
-  id:number,start:string,anchor:string,bars:number,fingerprint:string,settings:{cash:number,hold:number,fee:number,slippage:number,participation:number},
+  following_runs:number[],id:number,start:string,anchor:string,bars:number,fingerprint:string,settings:{cash:number,hold:number,fee:number,slippage:number,participation:number},
   trials:Trial[],observations:{symbol:string,kind:string,best:number,worst:number,drawdown:number,reactions:{move:number|null,excess:number|null,minutes:number}[]}[]
 }

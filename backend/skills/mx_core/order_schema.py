@@ -24,8 +24,6 @@ _LIST_ROW_KEYS = (
     "data",
     "orders",
     "orderList",
-    "posList",
-    "positionList",
 )
 
 # 待处理状态码（已报/未成交/处理中）
@@ -153,33 +151,35 @@ def parse_order_snapshot(payload: Any) -> tuple[list[dict[str, Any]], str]:
     if not isinstance(payload, dict):
         return [], ROWS_ERROR
     data_value = payload.get("data")
-    if isinstance(data_value, list):
-        rows = data_value
-    else:
-        source = data_value if isinstance(data_value, dict) else payload
-        if not isinstance(source, dict):
-            return [], ROWS_INVALID
-        rows = None
-        for key in _LIST_ROW_KEYS:
-            value = source.get(key)
-            if isinstance(value, list):
-                rows = value
-                break
-        if rows is None:
-            return [], ROWS_INVALID
+    envelopes = [payload]
+    if isinstance(data_value, dict):
+        envelopes.append(data_value)
+    candidates = [
+        obj[key]
+        for obj in envelopes
+        for key in _LIST_ROW_KEYS
+        if isinstance(obj.get(key), list)
+    ]
+    # A generic empty list must not mask a different non-empty order list.
+    if not candidates or any(value != candidates[0] for value in candidates[1:]):
+        return [], ROWS_INVALID
+    rows = candidates[0]
     if any(not isinstance(row, dict) for row in rows):
         return [], ROWS_INVALID
     parsed = [row for row in rows if isinstance(row, dict)]
     if parsed and any(not validate_order_row(row) for row in parsed):
         return [], ROWS_INVALID
     # Reject ambiguous snapshots before preflight or reconciliation consumes them.
-    if isinstance(data_value, dict) and "totalNum" in data_value:
-        if row_int_optional(data_value, "totalNum") != len(parsed):
+    for obj in envelopes:
+        if "totalNum" in obj and row_int_optional(obj, "totalNum") != len(parsed):
             return [], ROWS_INVALID
     seen = set()
     for row in parsed:
-        ids = {str(row[k]).strip() for k in ("id","orderID","orderId","order_id","entrustNo")
-               if row.get(k) is not None and str(row[k]).strip()}
+        ids = {
+            str(row[k]).strip()
+            for k in ("id", "orderID", "orderId", "order_id", "entrustNo")
+            if row.get(k) is not None and str(row[k]).strip()
+        }
         if len(ids) > 1 or seen.intersection(ids):
             return [], ROWS_INVALID
         seen.update(ids)

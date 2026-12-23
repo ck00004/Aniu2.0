@@ -335,8 +335,34 @@ def run_portfolio(run_id: int, req: Experiment, db: Session = Depends(get_db)):
     )
     if len(shadows) != len(req.shadow_ids):
         raise HTTPException(422, "对照组必须是同一轮的不同影子研究")
+    later = []
+    if req.following:
+        records = list(
+            db.scalars(
+                select(ResearchRecord)
+                .where(ResearchRecord.run_id > run_id)
+                .order_by(ResearchRecord.run_id)
+                .limit(req.following)
+            )
+        )
+        for rec in records:
+            if not rec.payload.get("decision_at"):
+                continue
+            matching = (
+                list(
+                    db.scalars(
+                        select(ShadowRecord)
+                        .where(ShadowRecord.run_id == rec.run_id)
+                        .order_by(ShadowRecord.id)
+                        .limit(30)
+                    )
+                )
+                if shadows
+                else []
+            )
+            later.append((rec, matching))
     try:
-        result = experiment(req, record, shadows)
+        result = experiment(req, record, shadows, later)
     except (ValueError, OverflowError, csv.Error) as exc:
         raise HTTPException(
             422, "回放输入无效，请检查交易日、快照时间、价格及成交量"

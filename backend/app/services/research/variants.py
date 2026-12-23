@@ -12,6 +12,7 @@ FROZEN = {
     "watch",
     "market",
     "breadth",
+    "origins",
     "feedback",
     "industries",
     "stocks",

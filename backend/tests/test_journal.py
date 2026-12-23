@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from time import time
-from test_research_desk import api, base
+from test_research_desk import base
 from app.db.database import session_scope
 from app.db.models import NewsEvent, StrategyRun, ResearchRecord, TradeIntent
 from app.services.research import journal
@@ -105,6 +105,13 @@ def test_attribution_uses_execution_and_real_prices_only(api):
                     provider_order_id=str(i),
                 )
             )
+    with session_scope() as db:
+        portfolio = dict(
+            positions_known=True, positions=[dict(symbol="600001", volume=100)]
+        )
+        opened = journal.open_origins(db, fills[:1], portfolio)
+        assert opened["600001"][0]["plan"] == "1"
+        assert not journal.open_origins(db, fills, portfolio)
     report = api.get(base + "/attribution?fee=10&slippage=10").json()
     assert report["samples"][0]["profit"] == 95.8
     assert report["samples"][0]["source"] == "cls" and report["stats"]["count"] == 1

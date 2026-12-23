@@ -31,6 +31,9 @@
     <p class="rd-muted">按持仓快照统计，浮盈和浮亏为观察区间极值。下次复核为建议时间。</p>
     <details v-for="(item,code) in record.tracking" :key="code">
       <summary>{{code}}　{{item.latest?.stance||'待补充观点'}}　观察 {{item.days}} 天　高点 {{percent(item.peak)}}　低点 {{percent(item.trough)}}</summary>
+      <p v-if="item.origin?.length">剩余仓位最早建仓距今 {{item.held_days}} 天 · 按可见成交先进先出核对</p>
+      <p v-for="o in item.origin" :key="o.plan">{{o.time}}　{{o.plan}}　均价 {{o.price}} · 剩余 {{o.remaining}} 股　{{o.reason}}　{{o.evidence.map(label).join(' · ')}}</p>
+      <small v-if="!item.origin?.length">成交记录与当前数量尚未完整配对，建仓依据待核实。</small>
       <p>初次假设　{{item.initial?.reason||'待补充'}}</p>
       <p>最新判断　{{item.latest?.reason||'待补充'}}　失效条件　{{item.latest?.invalidate||'未知'}}</p>
       <p>建议复核　{{item.next_check}}</p>

@@ -1,5 +1,5 @@
 import pytest
-from test_research_desk import api, base
+from test_research_desk import base
 from app.services.research.intelligence import (
     classify,
     market_fields,
@@ -83,3 +83,11 @@ def test_tracking_and_decision_evidence():
     )
     assert dossiers(data)[0]["evidence_ids"] == ["E1", "T1"]
     assert dossiers(data)[0]["status"] == "blocked"
+
+
+def test_market_observation_uses_its_own_timestamp_and_rejects_stale_or_future():
+    now = datetime.fromisoformat("2025-01-02T15:05:00+08:00")
+    assert market_fields(sample(1), now) is None
+    assert market_fields(sample(3), now) is None
+    assert market_fields(sample(2), now)["as_of"] == sample(2)["as_of"]
+    assert market_fields({**sample(2), "时间": "2025-01-02 08:00"}, now) is None

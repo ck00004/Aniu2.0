@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: aniu:2.0.1
+    image: aniu:2.1.0
     pull_policy: never
     container_name: aniu
     restart: unless-stopped

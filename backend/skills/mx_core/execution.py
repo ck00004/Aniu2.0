@@ -660,6 +660,9 @@ def _format_query_market_result(result: Any) -> dict[str, Any]:
             "error": "dataTableDTOList 中无有效 table 数据，请放宽查询条件。",
         }
 
+    from itertools import islice
+    from skills.mx_core.tables import table_rows
+    observations = list(islice(table_rows(result), 20))
     entities = []
     entity_tags = search_result.get("entityTagDTOList")
     if isinstance(entity_tags, list):
@@ -678,6 +681,7 @@ def _format_query_market_result(result: Any) -> dict[str, Any]:
         "ok": True,
         "question_id": str(search_result.get("questionId") or ""),
         "entities": entities,
+        "observations": observations,
         "table_count": len(tables),
         "total_rows": total_rows,
         "conditions": conditions,

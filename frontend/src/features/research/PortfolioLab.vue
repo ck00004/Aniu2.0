@@ -21,7 +21,7 @@
     <div class="rd-inputs"><label v-for="x in inputs" :key="x.key">{{x.name}}
       <input type="number" v-model.number="cfg[x.key]" required :min="x.min" :max="x.max" :step="x.step" /></label></div>
     <details><summary>撮合规则、行情格式及补充日历</summary>
-      <p>各组以空仓开始。主计划只模拟未被拦截的买入草案，影子组只模拟明确看多的观点。按后续首个有行情的交易日买入，达到持有期后尝试卖出。卖出与撤单草案不在空仓开仓。按时间、证券代码排序，共享组内资金。停牌不成交，封涨停不买、封跌停不卖，同一日允许分次成交，买单余量当日失效。</p>
+      <p>各组以空仓开始。主计划只模拟未被拦截的买入草案，影子组按看多买入，看空或失效卖出。可接续后续研究记录，在决策时间之后按相同模型和策略匹配对照组。按后续首个有行情的交易日买入，达到持有期后尝试卖出。可用后续卖出草案提前退出。无仓位、当日买入和撤单草案不会产生卖出成交。按时间、证券代码排序，共享组内资金。停牌不成交，封涨停不买、封跌停不卖，同一日允许分次成交，买单余量当日失效。</p>
       <pre>symbol,time,price,volume,benchmark,locked
 600001,2026-01-05 10:00:00,10,2000,3200,up
 600001,2026-01-06 10:00:00,11,3000,3210,</pre>
@@ -36,7 +36,7 @@
       </select>
     </div>
     <p>起点 {{result.start}}　初始资金 {{money(result.settings.cash)}}　持有 {{result.settings.hold}} 个观测交易日　费用及滑点 {{result.settings.fee+result.settings.slippage}} bp　参与率 {{percent(result.settings.participation)}}</p>
-    <small>曲线按起始资金归一化，虚线为 0%。未平仓部分按最后可见价格估值。过往快照的对照属于事后研究。</small>
+    <small>接续任务 {{result.following_runs?.join("、")||"无"}}。曲线按起始资金归一化，虚线为 0%。未平仓部分按最后可见价格估值。过往快照的对照属于事后研究。</small>
     <svg class="lab-chart" viewBox="0 0 920 208" role="img" aria-label="各虚拟组合累计收益率">
       <line x1="70" x2="916" :y1="y(0)" :y2="y(0)" stroke="#6e7b8d" stroke-dasharray="5,4"/>
       <text x="1" y="20">{{percent(scale)}}</text><text x="1" y="199">{{percent(-scale)}}</text>
@@ -48,7 +48,7 @@
         <td>{{t.payoff?.toFixed(2)??'—'}}</td><td>{{t.frequency.toFixed(2)}}</td><td>{{t.avg_days?.toFixed(1)??'—'}}</td><td>{{money(t.cost)}}</td><td>{{t.latency_ms!=null?t.latency_ms+' ms':'—'}}</td>
       </tr></tbody>
     </table>
-    <details v-for="(t,i) in result.trials" :key="i"><summary>{{t.name}} · {{t.orders}} 笔成交 · 期末权益 {{money(t.end)}} · 现金 {{money(t.cash)}}</summary>
+    <details v-for="(t,i) in result.trials" :key="i"><summary>{{t.name}} · {{t.rounds}} 轮 · {{t.orders}} 笔成交 · 期末权益 {{money(t.end)}} · 现金 {{money(t.cash)}}</summary>
       <p>{{t.strategy}}　{{t.tokens??'—'}} Token</p>
       <div class="rd-refs"><span v-for="(v,k) in t.reasons" :key="k">{{k}} × {{v}}</span><span v-for="(v,k) in t.holdings" :key="k">持仓 {{k}} · {{v}} 股</span></div>
       <small>最多展示前 250 笔</small>
@@ -76,11 +76,12 @@ const emit=defineEmits<{reload:[id:number]}>()
 const id=props.record.run_id
 const selected=ref(props.record.shadows.slice(0,3).map(s=>s.id)),records=ref<Simulation[]>([]),selectedId=ref(0)
 const busy=ref(false),error=ref(''),csvText=ref(''),source=ref(''),extraDays=ref('')
-const cfg=ref({cash:100000,fee:3,slippage:2,participation:.1,hold:1,lot:100,shadow_qty:100})
+const cfg=ref({cash:100000,fee:3,slippage:2,participation:.1,hold:1,lot:100,shadow_qty:100,following:0})
 const inputs=[
   {key:'cash',name:'初始资金（元）',min:1,max:1e10,step:.01},{key:'fee',name:'单边费用（bp）',min:0,max:500,step:.1},
   {key:'slippage',name:'单边滑点（bp）',min:0,max:500,step:.1},{key:'participation',name:'最大成交参与率（0–1）',min:.001,max:1,step:.001},
   {key:'hold',name:'持有交易日',min:1,max:120,step:1},{key:'lot',name:'每手股数',min:1,max:1000,step:1},
+  {key:'following',name:'接续轮数（0–30）',min:0,max:30,step:1},
   {key:'shadow_qty',name:'影子单标的股数',min:1,max:1000000,step:1}
 ] as const
 const colors=['#4dd5ac','#87b4ff','#f7bb6e','#bfa6ff','#f99699','#79d9e2','#e4ef91']

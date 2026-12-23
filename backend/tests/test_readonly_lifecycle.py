@@ -2,7 +2,6 @@ import json
 from types import SimpleNamespace
 import httpx
 import pytest
-from test_research_desk import api
 from scripts.audit_mx import probe, BASE
 from app.db.database import session_scope
 from app.db.models import TradeIntent
@@ -79,3 +78,16 @@ def test_batch_conflict_timeout_and_return(api):
         "canceled_partial": 1,
     }
     assert not service.reconcile_all_open_intents(client)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"data": [], "totalNum": 1},
+        {"totalNum": 2, "data": {"orders": [row()], "totalNum": 1}},
+        {"data": {"list": [], "orders": [row()]}},
+        {"data": {"posList": []}},
+    ],
+)
+def test_snapshot_rejects_incomplete_or_ambiguous_envelopes(payload):
+    assert parse_order_snapshot(payload) == ([], ROWS_INVALID)

@@ -75,6 +75,7 @@ def _refset(snapshot):
         if v
         and k
         in {
+            "origins",
             "feedback",
             "breadth",
             "market",
@@ -265,6 +266,10 @@ class Team:
         self.data["observed_fills"] = journal.capture(accounts.get("mx_get_orders"))
         holdings = _safe_portfolio(accounts)
         self.snapshot["portfolio"] = holdings
+        with session_scope() as db:
+            self.snapshot["origins"] = journal.open_origins(
+                db, self.data["observed_fills"], holdings
+            )
         codes = symbols(
             [p["symbol"] for p in holdings.get("positions", [])]
             + list(watch.get("codes") or [])

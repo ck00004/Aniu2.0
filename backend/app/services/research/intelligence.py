@@ -190,6 +190,20 @@ def track_positions(snapshot, notes, prior, run_id):
     for p in positions.get("positions", []):
         code = p["symbol"].split(".")[0]
         old = prior.get(code, {})
+        origin = snapshot.get("origins", {}).get(code, [])
+        if (
+            origin
+            and old.get("origin")
+            and not {x["plan"] for x in origin}.intersection(
+                x["plan"] for x in old["origin"]
+            )
+        ):
+            old = {}
+        held = (
+            (at.date() - datetime.fromisoformat(origin[0]["time"]).date()).days
+            if origin
+            else None
+        )
         idea = next(
             (
                 idea
@@ -218,6 +232,8 @@ def track_positions(snapshot, notes, prior, run_id):
             volume=p["volume"],
         )
         items[code] = dict(
+            origin=origin,
+            held_days=held,
             since=start,
             days=(at.date() - datetime.fromisoformat(start).date()).days,
             initial=old.get("initial") or idea,
@@ -308,8 +324,19 @@ def market_fields(response, now):
             continue
         if "上涨家数" in node or "up" in node:
             try:
+                if node.get("日期") and node["日期"] != now.date().isoformat():
+                    continue
+                stamp = now
+                for key in ("时间", "交易时间", "as_of"):
+                    if key not in node:
+                        continue
+                    stamp = datetime.fromisoformat(str(node[key]))
+                    if not stamp.tzinfo:
+                        stamp = stamp.replace(tzinfo=SHANGHAI_TZ)
+                    if not timedelta(0) <= now - stamp <= timedelta(hours=6):
+                        raise ValueError("市场观测时间超出有效窗口")
                 return Breadth(
-                    as_of=now,
+                    as_of=stamp,
                     **{
                         k: node.get(k, node.get(v))
                         for k, v in aliases.items()

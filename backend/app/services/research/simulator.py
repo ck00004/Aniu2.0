@@ -20,6 +20,7 @@ class Experiment(BaseModel):
     lot: int = Field(default=100, ge=1, le=1000)
     shadow_qty: int = Field(default=100, ge=1, le=1000000)
     sessions: list[str] = Field(default_factory=list, max_length=1500)
+    following: int = Field(default=0, ge=0, le=30)
     shadow_ids: list[int] = Field(default_factory=list, max_length=6)
 
 
@@ -126,13 +127,15 @@ def observe(bars, start, targets):
     return out
 
 
-def simulate(req, bars, start, plans, name):
-    """Submit once per symbol on its first observed session. Exit on/after hold sessions."""
+def simulate(req, bars, start, plans, name, following=()):
+    """Process decisions strictly before each quote. Positions contain individual T+1 lots."""
+    from collections import deque
+
     cash = req.cash
     fee = req.fee / 10000
     slip = req.slippage / 10000
     pending = {}
-    positions = {}
+    positions = defaultdict(deque)
     last = {}
     fills = []
     reasons = defaultdict(int)
@@ -143,29 +146,44 @@ def simulate(req, bars, start, plans, name):
     sessions = sorted({at.date() for at, *_ in bars if at > start})
     index = {d: i for i, d in enumerate(sessions)}
     seen = set()
-    for p in plans:
-        code = str(p.get("symbol", "")).split(".")[0]
-        if p.get("action") != "BUY":
-            reasons["空仓不执行卖出或撤单"] += 1
-            continue
-        qty = int(p.get("quantity") or 0)
-        if (
-            code in pending
-            or not re.fullmatch("[0-9]{6}", code)
-            or qty <= 0
-            or qty % req.lot
-        ):
-            reasons["标的重复或委托单位不符"] += 1
-            continue
-        cap = float(p.get("price") or 0) if p.get("price_type") == "LIMIT" else None
-        if cap is not None and (not math.isfinite(cap) or cap <= 0):
-            reasons["限价无效"] += 1
-            continue
-        pending[code] = [qty, cap, None]
+    signals = deque([(start, plans), *following])
+    feed_count = 0
+
+    def queue(actions, when):
+        batch = set()
+        for p in actions:
+            code = str(p.get("symbol") or "").split(".")[0]
+            action = p.get("action")
+            if action not in ("BUY", "SELL"):
+                reasons["忽略非买卖动作"] += 1
+                continue
+            qty = int(p.get("quantity") or 0)
+            if (
+                code in batch
+                or not re.fullmatch("[0-9]{6}", code)
+                or qty <= 0
+                or qty % req.lot
+            ):
+                reasons["标的重复或委托单位不符"] += 1
+                continue
+            cap = float(p.get("price") or 0) if p.get("price_type") == "LIMIT" else None
+            if cap is not None and (not math.isfinite(cap) or cap <= 0):
+                reasons["限价无效"] += 1
+                continue
+            if code in pending:
+                reasons["后续计划替换未成交余量"] += 1
+            pending[code] = dict(
+                qty=qty, limit=cap, side=action, day=None, signal=when.isoformat()
+            )
+            batch.add(code)
 
     def mark(at):
         nonlocal peak, dd
-        value = cash + sum(x[0] * last[k] for k, x in positions.items())
+        value = cash + sum(
+            sum(lot[0] for lot in lots) * last[k]
+            for k, lots in positions.items()
+            if lots
+        )
         peak = max(peak, value)
         dd = min(dd, value / peak - 1)
         curve.append(dict(time=at.isoformat(), value=round(value, 2)))
@@ -177,61 +195,88 @@ def simulate(req, bars, start, plans, name):
         if previous and at != previous:
             mark(previous)
         previous = at
+        while signals and signals[0][0] < at:
+            signal, actions = signals.popleft()
+            queue(actions, signal)
+            feed_count += 1
         if code not in pending and code not in positions:
             continue
-        seen.add(code)
         day = index[at.date()]
+        seen.add(code)
         last[code] = price
         free = int(vol * req.participation) // req.lot * req.lot
         order = pending.get(code)
-        pos = positions.get(code)
-        if order and order[2] is None:
-            order[2] = day
-        if order and order[2] != day:
+        lots = positions[code]
+        if order and order["day"] is None:
+            order["day"] = day
+        if order and order["day"] != day:
             reasons["当日未成余量失效"] += 1
             del pending[code]
             order = None
-        if pos and day - pos[1] >= req.hold:
+        expiry = sum(lot[0] for lot in lots if day - lot[1] >= req.hold)
+        sell = bool(order and order["side"] == "SELL")
+        if sell or expiry:
             if locked in ("down", "halt") or not free:
                 reasons["卖出受限"] += 1
                 continue
-            qty = min(pos[0], free)
+            avail = sum(lot[0] for lot in lots if day > lot[1])
+            if not avail:
+                reasons["T+1 或无持仓"] += 1
+                pending.pop(code, None)
+                continue
             px = price * (1 - slip)
-            amount = px * qty * (1 - fee)
-            cash += amount
-            pos[0] -= qty
-            pos[3] += amount
-            action = "SELL"
-            if not pos[0]:
-                outcomes.append(
-                    dict(
-                        symbol=code, profit=round(pos[3] - pos[2], 2), days=day - pos[1]
+            if sell and order["limit"] is not None and px < order["limit"]:
+                reasons["卖价低于限价"] += 1
+                continue
+            qty = min(avail, free, order["qty"] if sell else expiry)
+            cash += qty * px * (1 - fee)
+            remaining = qty
+            while remaining:
+                lot = lots[0]
+                n = min(lot[0], remaining)
+                lot[0] -= n
+                lot[3] += n * px * (1 - fee)
+                remaining -= n
+                if not lot[0]:
+                    outcomes.append(
+                        dict(
+                            symbol=code,
+                            profit=round(lot[3] - lot[2], 2),
+                            days=day - lot[1],
+                        )
                     )
-                )
-                del positions[code]
+                    lots.popleft()
+            action = "SELL"
         elif order:
             if locked in ("up", "halt") or not free:
                 reasons["买入受限"] += 1
                 continue
             px = price * (1 + slip)
-            if order[1] is not None and px > order[1]:
+            if order["limit"] is not None and px > order["limit"]:
                 reasons["超限价"] += 1
                 continue
-            qty = min(order[0], free, int(cash / (px * (1 + fee))) // req.lot * req.lot)
+            qty = min(
+                order["qty"], free, int(cash / (px * (1 + fee))) // req.lot * req.lot
+            )
             if not qty:
                 reasons["资金不足"] += 1
                 continue
             amount = qty * px * (1 + fee)
             cash -= amount
-            pos = positions.setdefault(code, [0, day, 0.0, 0.0])
-            pos[0] += qty
-            pos[2] += amount
-            order[0] -= qty
-            if not order[0]:
-                del pending[code]
+            if lots and lots[-1][1] == day:
+                lots[-1][0] += qty
+                lots[-1][2] += amount
+            else:
+                lots.append([qty, day, amount, 0.0])
             action = "BUY"
         else:
             continue
+        source = "到期退出"
+        if order and order["side"] == action:
+            order["qty"] -= qty
+            source = order["signal"]
+            if order["qty"] == 0:
+                del pending[code]
         cost += qty * (abs(px - price) + px * fee)
         fills.append(
             dict(
@@ -241,6 +286,7 @@ def simulate(req, bars, start, plans, name):
                 qty=qty,
                 price=round(px, 5),
                 cash=round(cash, 2),
+                signal=source,
             )
         )
     if not previous:
@@ -266,7 +312,10 @@ def simulate(req, bars, start, plans, name):
         if losses and wins
         else None,
         avg_days=sum(r["days"] for r in outcomes) / len(outcomes) if outcomes else None,
-        holdings={k: x[0] for k, x in positions.items()},
+        rounds=feed_count,
+        holdings={
+            k: sum(lot[0] for lot in lots) for k, lots in positions.items() if lots
+        },
         fills=fills[:250],
         closed=outcomes,
         reasons=dict(reasons),
@@ -274,25 +323,55 @@ def simulate(req, bars, start, plans, name):
     )
 
 
-def experiment(req, record, shadows):
-    bars = parse(req)
-    data = record.payload
-    asof = data.get("decision_at") or data.get("snapshot", {}).get("as_of")
-    if not asof:
-        raise ValueError("该轮没有有效时点")
-    start = datetime.fromisoformat(asof)
-    if start.tzinfo is None:
-        raise ValueError("快照时间缺少时区")
-    start = start.astimezone(SHANGHAI_TZ)
-    blocked = (
+def _anchor(data):
+    stamp = data.get("decision_at") or (data.get("snapshot") or {}).get("as_of")
+    if not stamp:
+        raise ValueError("缺少决策时间")
+    at = datetime.fromisoformat(stamp)
+    if at.tzinfo is None:
+        raise ValueError("时间缺少时区")
+    return at.astimezone(SHANGHAI_TZ)
+
+
+def _blocked(data):
+    return (
         data.get("blocked")
         or data.get("validation_passed") is False
+        or (data.get("execution") or {}).get("blocked_actions")
+        or (data.get("usage") or {}).get("stop")
         or (
-            data.get("options", {}).get("collaborate")
-            and data.get("review", {}).get("verdict") != "PASS"
+            (data.get("options") or {}).get("collaborate")
+            and (data.get("review") or {}).get("verdict") != "PASS"
         )
     )
+
+
+def _virtual(req, shadow):
+    return [
+        dict(
+            action="BUY" if i["stance"] == "看多" else "SELL",
+            symbol=i["symbol"],
+            quantity=req.shadow_qty,
+        )
+        for i in shadow.result.get("ideas", [])
+        if i.get("stance") in ("看多", "看空", "失效")
+    ]
+
+
+def experiment(req, record, shadows, subsequent=()):
+    bars = parse(req)
+    data = record.payload
+    start = _anchor(data)
+    asof = start.isoformat()
+    blocked = _blocked(data)
     plans = data.get("plans", [])
+    timeline = []
+    for other, variants in subsequent:
+        at = _anchor(other.payload)
+        if at <= start or at >= bars[-1][0]:
+            continue
+        timeline.append((at, other, variants))
+    timeline.sort(key=lambda t: t[0])
     targets = {
         (
             p["symbol"].split(".")[0],
@@ -307,16 +386,36 @@ def experiment(req, record, shadows):
         for i in data.get("notes", {}).get("stocks", {}).get("ideas", [])
         if i["symbol"] not in planned
     )
+    steps = [
+        (at, [] if _blocked(r.payload) else r.payload.get("plans", []))
+        for at, r, _ in timeline
+    ]
     results = [
-        simulate(req, bars, start, [] if blocked else plans, "主计划 · " + record.model)
+        simulate(
+            req,
+            bars,
+            start,
+            [] if blocked else plans,
+            "主计划 · " + record.model,
+            steps,
+        )
     ]
     for s in shadows:
-        virtual = [
-            dict(action="BUY", symbol=i["symbol"], quantity=req.shadow_qty)
-            for i in s.result.get("ideas", [])
-            if i.get("stance") == "看多"
-        ]
-        trial = simulate(req, bars, start, virtual, f"#{s.id} · {s.model}")
+        steps = []
+        for at, r, variants in timeline:
+            match = next(
+                (
+                    x
+                    for x in variants
+                    if x.model == s.model and x.strategy == s.strategy
+                ),
+                None,
+            )
+            if match:
+                steps.append((at, _virtual(req, match)))
+        trial = simulate(
+            req, bars, start, _virtual(req, s), f"#{s.id} · {s.model}", steps
+        )
         trial.update(
             strategy=s.strategy,
             latency_ms=s.result.get("latency_ms"),
@@ -326,6 +425,7 @@ def experiment(req, record, shadows):
     return dict(
         start=asof,
         anchor="decision" if data.get("decision_at") else "snapshot",
+        following_runs=[r.run_id for _, r, _ in timeline],
         fingerprint=digest(req.csv_text),
         bars=len(bars),
         trials=results,

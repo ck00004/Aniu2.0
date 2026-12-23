@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta
 from math import isfinite
 import io, csv, re
+from skills.mx_core.tables import table_rows
 from app.services.service_values import SHANGHAI_TZ
 
 
@@ -31,7 +32,27 @@ def query_spec(record):
 
 
 def extract(payload, codes, start, stop):
-    nodes = [payload]
+    joined = {}
+    for row in table_rows(payload):
+        code = str(row.get("证券代码", "")).split(".")[0]
+        ts = row.get("交易时间") or row.get("时间")
+        if code not in codes or not ts or ":" not in str(ts):
+            continue
+        key = (code, str(ts))
+        record = joined.setdefault(key, dict(symbol=code, time=ts))
+        for field, value in row.items():
+            if field in ("收盘价", "成交价"):
+                k, v = "price", float(value)
+            elif re.fullmatch(r"(分钟)?成交量[（(][手股][）)]", field):
+                if not re.fullmatch(r"\d{1,12}", str(value)):
+                    continue
+                k, v = "volume", int(value) * (100 if "手" in field else 1)
+            else:
+                continue
+            if k in record and record[k] != v:
+                raise ValueError("行情字段冲突")
+            record[k] = v
+    nodes = list(joined.values()) if joined else [payload]
     rows = {}
     for _ in range(100000):
         if not nodes:
@@ -48,6 +69,8 @@ def extract(payload, codes, start, stop):
         ts = row.get("time") or row.get("时间") or row.get("交易时间")
         if code not in codes or not ts:
             nodes.extend(list(row.values())[:80])
+            continue
+        if ":" not in str(ts):
             continue
         at = datetime.fromisoformat(str(ts))
         if at.tzinfo:

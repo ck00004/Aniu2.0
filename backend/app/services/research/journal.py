@@ -296,3 +296,83 @@ def industries(data):
             result[code] = name[:32]
         todo.extend(list(obj.values())[:35])
     return result
+
+
+def open_origins(db, fills, portfolio):
+    """Map open lots only when the visible ledger reconciles to the holding quantity."""
+    if not fills or not portfolio.get("positions_known"):
+        return {}
+    volumes = {
+        x["symbol"].split(".")[0]: x["volume"] for x in portfolio.get("positions", [])
+    }
+    books = defaultdict(deque)
+    for f in sorted(fills, key=lambda x: x["order_time"]):
+        symbol = f["symbol"].split(".")[0]
+        if symbol not in volumes:
+            continue
+        queue = books[symbol]
+        qty = f["filled_quantity"]
+        if f["side"] == "buy":
+            queue.append([f, qty])
+        else:
+            while queue and qty:
+                used = min(queue[0][1], qty)
+                qty -= used
+                queue[0][1] -= used
+                if not queue[0][1]:
+                    queue.popleft()
+    keys = [lot[0]["order_id"] for queue in books.values() for lot in queue]
+    if not keys or len(keys) > 500:
+        return {}
+    matches = {
+        t.provider_order_id: (t, rec.payload)
+        for t, rec in db.execute(
+            select(TradeIntent, ResearchRecord)
+            .join(ResearchRecord, TradeIntent.run_id == ResearchRecord.run_id)
+            .where(
+                TradeIntent.provider_order_id.in_(keys),
+                TradeIntent.side == "BUY",
+                TradeIntent.status.in_(["filled", "canceled_partial"]),
+            )
+        )
+    }
+    origins = {}
+    for symbol, queue in books.items():
+        if sum(q[1] for q in queue) != volumes[symbol] or not queue:
+            continue
+        items = []
+        for f, qty in queue:
+            match = matches.get(f["order_id"])
+            if not match:
+                break
+            intent, payload = match
+            if (
+                intent.symbol.split(".")[0] != symbol
+                or intent.quantity != f["order_quantity"]
+            ):
+                break
+            docs = [
+                d
+                for d in payload.get("dossiers", [])
+                if d["action"] == "BUY"
+                and d["status"] != "blocked"
+                and d["symbol"] == symbol
+                and d["quantity"] == intent.quantity
+            ]
+            if len(docs) != 1:
+                break
+            d = docs[0]
+            items.append(
+                dict(
+                    plan=d["id"],
+                    run=intent.run_id,
+                    time=f["order_time"],
+                    price=f["filled_price"],
+                    remaining=qty,
+                    reason=d.get("reason", ""),
+                    evidence=d["evidence_ids"],
+                )
+            )
+        else:
+            origins[symbol] = items
+    return origins
