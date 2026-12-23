@@ -6,16 +6,28 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Lock
 from time import monotonic
-from typing import Literal
+from typing import Literal, Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.services.token_estimator import estimate_messages_tokens, estimate_text_tokens
 
 
+class ShadowSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model: str = Field(default="", max_length=128)
+    strategy: str = Field(min_length=2, max_length=2000)
+
+
 class Options(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     collaborate: bool = False
+    models: dict[
+        Literal["market", "stocks", "holdings", "review", "jin10", "cls"],
+        Annotated[str, Field(min_length=1, max_length=128)],
+    ] = Field(default_factory=dict)
+    variants: list[ShadowSpec] = Field(default_factory=list, max_length=3)
+    auto_shadow: bool = False
     incremental: bool = True
     parallel: bool = True
     memory: bool = True
@@ -55,6 +67,9 @@ class Budget:
         self.repetitions = {}
         self.metrics = {}
         self.stop = None
+        self.events = []
+        self.active = {}
+        self.tools_by_role = {}
 
     def check(self):
         if self.cancel is not None and self.cancel.is_set():
@@ -97,6 +112,20 @@ class Budget:
                     self.stop = f"同参数调用过多，已中止 {name}"
             self.check()
             self.calls += 1
+            actor = role.get()
+            self.tools_by_role[actor] = self.tools_by_role.get(actor, 0) + 1
+            self._event(actor, "tool", name)
+
+    def _event(self, actor, kind, name):
+        self.events.append(
+            dict(
+                role=actor,
+                kind=kind,
+                name=name,
+                ms=round((monotonic() - self.start) * 1000),
+            )
+        )
+        self.events = self.events[-200:]
 
     def transport(self, send, **kwargs):
         import json
@@ -113,6 +142,9 @@ class Budget:
                 self.stop = "剩余 Token 预算不足以发送下一次请求"
                 raise BudgetExceeded(self.stop)
             self.reserved += estimate
+            actor = role.get()
+            self.active[actor] = self.active.get(actor, 0) + 1
+            self._event(actor, "start", str(body.get("model", ""))[:128])
         start = monotonic()
         kwargs["timeout_seconds"] = min(
             kwargs["timeout_seconds"],
@@ -141,6 +173,12 @@ class Budget:
             )
             with self.lock:
                 self.reserved -= estimate
+                self.active[actor] -= 1
+                self._event(
+                    actor,
+                    "failed" if response is None else "done",
+                    str(body.get("model", ""))[:128],
+                )
                 self.cost += value
                 metric = self.metrics.setdefault(
                     role.get(),
@@ -168,7 +206,13 @@ class Budget:
                 seconds=round(monotonic() - self.start, 2),
                 tokens=self.cost,
                 tools=self.calls,
-                stages=dict(self.metrics),
+                stages={
+                    k: {**v, "efforts": list(v["efforts"])}
+                    for k, v in self.metrics.items()
+                },
+                active=[name for name, n in self.active.items() if n],
+                tool_counts=dict(self.tools_by_role),
+                events=list(self.events),
                 stop=self.stop,
             )
 

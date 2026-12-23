@@ -1,6 +1,9 @@
 import type { PositionOverview } from '../../types.ts'
 
 export interface Options {
+  models?:Record<string,string>
+  variants?:{strategy:string,model:string}[]
+  auto_shadow?:boolean
   collaborate: boolean
   parallel: boolean
   incremental: boolean
@@ -14,6 +17,9 @@ export interface Options {
   effort: 'low' | 'medium' | 'high' | 'max'
 }
 export interface Usage {
+  active?:string[]
+  events?:{role:string,kind:string,name:string,ms:number}[]
+  tool_counts?:Record<string,number>
   run_id?: number
   seconds: number
   tokens: number
@@ -78,4 +84,15 @@ export interface Journal {
   samples:{symbol:string,date:string,buy:string,sell:string,qty:number,days:number,entry:number,exit:number,gross:number,cost:number,profit:number}[],
   groups:(Totals&{dimension:string,key:string})[],
   candidates:{run:number,symbol:string,kind:string,reason:string}[]
+}
+
+export interface Trial {
+  name:string, cash:number, end:number, net:number, drawdown:number, orders:number, trades:number, frequency:number,
+  cost:number, win_rate:number|null, payoff:number|null, avg_days:number|null, latency_ms?:number, tokens?:number, strategy?:string,
+  curve:{time:string,value:number}[], holdings:Record<string,number>, reasons:Record<string,number>,
+  fills:{symbol:string,action:string,time:string,qty:number,price:number,cash:number}[]
+}
+export interface Simulation{
+  id:number,start:string,anchor:string,bars:number,fingerprint:string,settings:{cash:number,hold:number,fee:number,slippage:number,participation:number},
+  trials:Trial[],observations:{symbol:string,kind:string,best:number,worst:number,drawdown:number,reactions:{move:number|null,excess:number|null,minutes:number}[]}[]
 }

@@ -22,6 +22,7 @@
     <div v-if="desk?.live.length" class="rd-live">
       <div v-for="u in desk.live" :key="u.run_id" class="rd-row">
         <span class="rd-dot"/>运行中 #{{u.run_id}}　{{u.seconds}} s　{{u.tokens.toLocaleString()}} Token　工具 {{u.tools}} 次
+        <span v-for="key in u.active" :key="key" class="rd-tag">{{label(key)}} 请求中</span>
         <span class="rd-muted">已返回　{{Object.keys(u.stages).map(label).join(' / ') || '等待响应'}}</span>
       </div>
     </div>
@@ -79,6 +80,7 @@
         <Metrics :usage="d.usage"/>
       </template>
       <Strategy v-else-if="tab==='study'" :record="d"/>
+      <PortfolioLab v-else-if="tab==='simulation'" :record="d" :key="d.run_id" @reload="reload"/>
       <template v-else-if="tab==='audit'">
         <section class="rd-surface">
           <div class="rd-row"><h2>计划版本</h2><span class="rd-tag">{{decisionStatus(d)}}</span><small>仅记录当时决策，后续变化请核对委托。</small></div>
@@ -132,11 +134,13 @@ import Metrics from '@/features/research/Metrics.vue'
 import ReplayLab from '@/features/research/ReplayLab.vue'
 import MarketStudy from '@/features/research/MarketStudy.vue'
 import JournalView from '@/features/research/JournalView.vue'
+import PortfolioLab from '@/features/research/PortfolioLab.vue'
 const tabs=[
   {key:'agents',label:'Agent 协作',icon:Workflow},{key:'events',label:'情报中心',icon:Newspaper},
   {key:'market',label:'情绪周期',icon:ChartColumn},
   {key:'study',label:'策略研究',icon:ChartColumn},{key:'audit',label:'交易复盘',icon:History},
   {key:'journal',label:'收益归因',icon:ChartColumn},
+  {key:'simulation',label:'组合实验',icon:Workflow},
   {key:'settings',label:'运行配置',icon:Settings2},
 ]
 const tab=ref('agents'), id=ref(0), desk=ref<Desk>(), d=ref<RecordDetail>(), error=ref(''),busy=ref(false)

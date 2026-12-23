@@ -73,3 +73,7 @@
 .rd-controls select { min-width:110px }
 .rd-live { border-radius:9px; padding:13px 18px; background:#132824; color:#b3eddb }
 .rd-dot { background:var(--accent); width:8px; height:8px; border-radius:50%; box-shadow:0 0 0 4px #63e6bd15 }
+
+.rd-tabs { gap:clamp(10px,1.6vw,24px);flex-wrap:wrap;row-gap:0 }
+.rd-tabs button { white-space:nowrap }
+.rd details > summary { cursor:pointer }

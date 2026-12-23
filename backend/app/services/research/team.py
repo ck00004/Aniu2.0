@@ -25,6 +25,7 @@ from app.services.service_values import SHANGHAI_TZ
 from .analysis import compact, portfolio, read_results, symbols, tool_evidence
 from .budget import Budget, BudgetExceeded, Options, stage
 from .events import digest
+from .profiles import for_role
 from . import intelligence, journal
 
 log = logging.getLogger(__name__)
@@ -109,9 +110,10 @@ def opinion(
         + "。不确定时明确指出。格式遵循 "
         + json.dumps(schema.model_json_schema(), ensure_ascii=False)
     )
+    settings = for_role(settings, options, role, model)
     with stage(role):
         text, _, _ = llm_service.generate_text(
-            model=model or settings.llm_model,
+            model=settings.llm_model,
             api_key=settings.llm_api_key,
             base_url=settings.llm_base_url,
             system_prompt=prompt,
@@ -209,7 +211,8 @@ class Team:
             "mx_get_self_selects",
         }:
             raise ValueError("研究阶段只允许读取")
-        self.budget.tool(name, args)
+        with stage("collection"):
+            self.budget.tool(name, args)
         result = mx_skill_service.execute_tool(
             client=client,
             app_settings=self.settings,
@@ -361,6 +364,7 @@ class Team:
                 timespec="seconds"
             )
         plans = extract_planned_actions(decision.get("tool_calls"))
+        self.data["validation_passed"] = bool(decision.get("data_validation_passed"))
         history = decision["plan_revisions"]
         for rev in history:
             rev["plan_id"] = f"{self.run_id}-v{rev['revision']}"
@@ -420,6 +424,10 @@ class Team:
 
     def save(self):
         self.data["usage"] = self.budget.report()
+        if self.data.get("plan_id"):
+            self.data.setdefault(
+                "decision_at", datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds")
+            )
         if self.snapshot.get("as_of"):
             if not self.options.collaborate:
                 self.previous = intelligence.context(self.snapshot, self.run_id)

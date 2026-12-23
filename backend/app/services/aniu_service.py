@@ -2209,6 +2209,14 @@ class AniuService:
             if team is not None:
                 try:
                     team.save()
+                    if (team.options.collaborate and team.options.auto_shadow and team.options.variants
+                            and team.data.get("plan_id") and team.data.get("execution")
+                            and not (cancel_event and cancel_event.is_set())):
+                        from app.services.research.variants import compare
+                        from app.db.database import session_scope as shadow_session
+
+                        with shadow_session() as shadow_db:
+                            compare(shadow_db,run_id,team.snapshot,team.settings,team.options,team.options.variants)
                 except Exception:
                     # A journal failure after submission must never re-run the trade.
                     logger.exception("Research trace unavailable for run %s", run_id)

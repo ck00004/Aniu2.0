@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+import csv
+from app.services.research.simulator import Experiment, experiment
+from app.db.models import ReplayRecord
 from types import SimpleNamespace
 from typing import Literal
 
@@ -24,7 +27,7 @@ from app.db.models import (
 )
 from app.services.research.budget import Budget, Options, live_reports, scope
 from app.services.research.events import evidence
-from app.services.research import journal, lifecycle
+from app.services.research import journal, lifecycle, variants
 from app.services.research.intelligence import Breadth, series, validation
 from app.db.models import MarketObservation
 from sqlalchemy.exc import IntegrityError
@@ -194,26 +197,8 @@ def shadow(run_id: int, payload: ShadowRequest, db: Session = Depends(get_db)):
     frozen = rec.payload.get("snapshot", {})
     if not frozen.get("as_of") or not rec.payload.get("options", {}).get("collaborate"):
         raise HTTPException(409, "请选择含独立研究快照的协作任务")
-    # Exclude later tool reads, conclusions, actual orders and review from the baseline.
-    inputs = {
-        k: v
-        for k, v in frozen.items()
-        if k
-        in {
-            "as_of",
-            "feeds",
-            "watch",
-            "market",
-            "breadth",
-            "feedback",
-            "industries",
-            "stocks",
-            "memory",
-            "prior",
-            "portfolio",
-            "missing",
-        }
-    }
+    # Only allow pre-decision fields.
+    inputs = {k: v for k, v in frozen.items() if k in variants.FROZEN}
     cfg = db.scalar(select(AppSettings).limit(1))
     if not cfg or not cfg.llm_base_url or not cfg.llm_api_key:
         raise HTTPException(409, "尚未配置模型")
@@ -300,3 +285,101 @@ def event_reviews(key: int, db: Session = Depends(get_db)):
 @router.post("/events/{key}/reviews")
 def review_event(key: int, payload: lifecycle.Judgment, db: Session = Depends(get_db)):
     return lifecycle.transition(db, key, payload)
+
+
+@router.post("/runs/{run_id}/compare")
+def compare_models(run_id: int, db: Session = Depends(get_db)):
+    record = db.get(ResearchRecord, run_id)
+    if (
+        not record
+        or not record.payload.get("options", {}).get("collaborate")
+        or not record.payload.get("snapshot", {}).get("as_of")
+    ):
+        raise HTTPException(409, "需要包含冻结快照的协作任务")
+    opts = options_for(db)
+    if not opts.variants:
+        raise HTTPException(422, "请先配置对照模型和策略")
+    cfg = db.scalar(select(AppSettings).limit(1))
+    if not cfg or not cfg.llm_api_key:
+        raise HTTPException(409, "请先配置模型服务")
+    settings = SimpleNamespace(
+        **{
+            k: getattr(cfg, k)
+            for k in (
+                "llm_api_key",
+                "llm_base_url",
+                "llm_model",
+                "llm_thinking_enabled",
+                "llm_reasoning_effort",
+            )
+        }
+    )
+    frozen = record.payload["snapshot"]
+    db.rollback()
+    results = variants.compare(db, run_id, frozen, settings, opts, opts.variants)
+    db.commit()
+    return results
+
+
+@router.post("/runs/{run_id}/replay")
+def run_portfolio(run_id: int, req: Experiment, db: Session = Depends(get_db)):
+    record = db.get(ResearchRecord, run_id)
+    if not record:
+        raise HTTPException(404, "缺少研究记录")
+    shadows = list(
+        db.scalars(
+            select(ShadowRecord)
+            .where(ShadowRecord.id.in_(req.shadow_ids), ShadowRecord.run_id == run_id)
+            .order_by(ShadowRecord.id)
+        )
+    )
+    if len(shadows) != len(req.shadow_ids):
+        raise HTTPException(422, "对照组必须是同一轮的不同影子研究")
+    try:
+        result = experiment(req, record, shadows)
+    except (ValueError, OverflowError, csv.Error) as exc:
+        raise HTTPException(
+            422, "回放输入无效，请检查交易日、快照时间、价格及成交量"
+        ) from exc
+    row = ReplayRecord(
+        run_id=run_id, settings=req.model_dump(exclude={"csv_text"}), result=result
+    )
+    db.add(row)
+    db.commit()
+    return dict(id=row.id, settings=row.settings, **result)
+
+
+@router.get("/runs/{run_id}/replays")
+def replays(run_id: int, db: Session = Depends(get_db)):
+    return [
+        dict(id=r.id, settings=r.settings, **r.result)
+        for r in db.scalars(
+            select(ReplayRecord)
+            .where(ReplayRecord.run_id == run_id)
+            .order_by(ReplayRecord.id.desc())
+            .limit(5)
+        )
+    ]
+
+
+@router.post("/runs/{run_id}/historical")
+def historical_bars(run_id: int, db: Session = Depends(get_db)):
+    from skills.mx_core.client import MXClient
+    from app.services.research.history import history
+
+    record = db.get(ResearchRecord, run_id)
+    if not record:
+        raise HTTPException(404, "缺少研究快照")
+    key = db.scalar(select(AppSettings.mx_api_key).limit(1))
+    if not key:
+        raise HTTPException(409, "请先配置妙想接口")
+    frozen = SimpleNamespace(payload=record.payload)
+    db.rollback()
+    try:
+        with MXClient(api_key=key) as client:
+            result = history(client, frozen)
+    except Exception as exc:
+        raise HTTPException(
+            422, "没有可识别的结构化分钟行情，请检查接口支持范围或导入 CSV"
+        ) from exc
+    return dict(csv_text=result)

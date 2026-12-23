@@ -6,7 +6,7 @@ import {
   TOKEN_STORAGE_KEY,
 } from '../constants.ts'
 
-import type { EventTrail, Journal, RegimeHistory, Desk, EventPage, Options, RecordDetail, Usage } from '../features/research/types.ts'
+import type { Simulation, EventTrail, Journal, RegimeHistory, Desk, EventPage, Options, RecordDetail, Usage } from '../features/research/types.ts'
 
 const API_PREFIX = '/api/aniu'
 const DEFAULT_TIMEOUT_MS = 20000
@@ -214,6 +214,14 @@ export const api = {
   databaseHistory() {
     return request<import('../features/database/status.ts').History>(API_PREFIX + '/database/history')
   },
+  compareVariants(id:number){
+    return request<{ok:boolean,model:string}[]>(API_PREFIX+'/research/runs/'+id+'/compare',{method:'POST',timeoutMs:300000})
+  },
+  simulate(id:number,data:unknown){
+    return request<Simulation>(API_PREFIX+'/research/runs/'+id+'/replay',{method:'POST',body:JSON.stringify(data),timeoutMs:90000})
+  },
+  simulations(id:number){return request<Simulation[]>(API_PREFIX+'/research/runs/'+id+'/replays')},
+  historical(id:number){return request<{csv_text:string}>(API_PREFIX+'/research/runs/'+id+'/historical',{method:'POST',timeoutMs:45000})},
   journal(fee:number,slippage:number){
     return request<Journal>(API_PREFIX+'/research/attribution?fee='+fee+'&slippage='+slippage)
   },
