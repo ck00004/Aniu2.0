@@ -172,6 +172,17 @@ def parse_order_snapshot(payload: Any) -> tuple[list[dict[str, Any]], str]:
     parsed = [row for row in rows if isinstance(row, dict)]
     if parsed and any(not validate_order_row(row) for row in parsed):
         return [], ROWS_INVALID
+    # Reject ambiguous snapshots before preflight or reconciliation consumes them.
+    if isinstance(data_value, dict) and "totalNum" in data_value:
+        if row_int_optional(data_value, "totalNum") != len(parsed):
+            return [], ROWS_INVALID
+    seen = set()
+    for row in parsed:
+        ids = {str(row[k]).strip() for k in ("id","orderID","orderId","order_id","entrustNo")
+               if row.get(k) is not None and str(row[k]).strip()}
+        if len(ids) > 1 or seen.intersection(ids):
+            return [], ROWS_INVALID
+        seen.update(ids)
     return parsed, (ROWS_VALID_DATA if parsed else ROWS_VALID_EMPTY)
 
 

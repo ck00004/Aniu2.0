@@ -31,6 +31,7 @@ from skills.mx_core.order_schema import (
     PENDING_ORDER_STATUSES,
     ROWS_ERROR,
     ROWS_INVALID,
+    get_order_quantities,
     get_order_side,
     get_order_status,
     get_order_symbol,
@@ -526,9 +527,7 @@ class TradeIntentService:
         P0-1/P0-3（2026-10 复审）：
         - 委托列表解析与 execution._payload_rows 同源（含 orderList），
           结构无法识别视为"不可判定"，保持阻塞。
-        - 按远端单号优先匹配；无单号时按 标的+方向 唯一匹配。
-        - "查不到痕迹"≠"未提交"：需连续 UNKNOWN_MIN_CHECKS 次独立核验
-          且超过等待期才收敛 failed；此前保持 UNKNOWN 阻塞。
+        - 只核对唯一委托号、证券、方向及数量。不可见或证据冲突保持阻塞。
         - 正常 SUBMITTED/PARTIALLY_FILLED 意图同步为远端真实状态
           （filled/partially_filled/canceled/submitted）。
         """
@@ -605,6 +604,12 @@ class TradeIntentService:
                     matched_row = None
 
                 if matched_row is not None:
+                    ordered, dealt = get_order_quantities(matched_row)
+                    if (get_order_side(matched_row) != intent.side
+                            or (intent.quantity and ordered != intent.quantity)
+                            or (intent.status == "partially_filled" and not dealt)):
+                        intent.note = "委托方向、数量或成交进度冲突，保留原状态等待核对"
+                        continue
                     intent.status = order_terminal_status(matched_row)
                     intent.note = "已按远端委托列表同步状态"
                     intent.unknown_checks = 0
@@ -617,9 +622,6 @@ class TradeIntentService:
                 # ---- 查不到对应委托：按意图状态分别处理 ----
                 # P0-1b（第三轮复审）：委托从列表消失 ≠ 未提交。订单可能
                 # 已成交、已撤销或进入历史委托列表。
-                # - unknown：允许经可见性等待后判定"未提交"（该意图本来
-                #   就是因为发送状态不明才进入 UNKNOWN，无单号时这是
-                #   唯一可用证据）。
                 # - submitted/partially_filled：订单确认提交过——消失只
                 #   能说明"当前列表查不到"，绝不能判 failed 解除阻塞；
                 #   保持原状态，等待委托重新可见或人工核对。
@@ -775,6 +777,15 @@ class TradeIntentService:
                 ).all()
             )
 
+        # Use one immutable response for this batch only. Every preflight reads afresh.
+        from types import SimpleNamespace
+
+        try:
+            snapshot = client.get_orders()
+        except Exception:
+            logger.warning("批量同步委托失败，现有意图保持阻塞")
+            return {}
+        client = SimpleNamespace(get_orders=lambda: snapshot)
         status_counts: dict[str, int] = {}
         for symbol in symbols:
             for intent in self.reconcile_open_trade_intents(client, symbol=symbol):
