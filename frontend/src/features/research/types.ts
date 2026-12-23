@@ -61,8 +61,21 @@ export interface RecordDetail {
       stats: {count:number, gross:number|null, win_rate:number|null, payoff:number|null}
     },
     tools?: { id: string, tool: string, query?: string, ok: boolean, sample?: string }[],
-    memory?: { id: number, content: string }[]
+    memory?: { id: number, content: string, kind?:string, weight?:number }[]
+    feedback?:{symbol:string,count:number,gross:number,losses:number,last_entry:string,reminder:string}[]
   },
   intents: { action_id?:number, symbol: string, side: string, quantity: number, status: string, updated_at: string, order_id?:string }[],
   shadows: { id: number, model: string, strategy: string, result: Opinion & {usage: Usage}, created_at: string }[]
+}
+
+export interface EventTrail {
+  stage:string,revision:number,allowed:string[],
+  history:{at:string,stage:string,reason:string,evidence:number[]}[]
+}
+export interface Totals {count:number,gross:number|null,win_rate:number|null,payoff:number|null}
+export interface Journal {
+  stats:Totals, excluded:string[], window:number,
+  samples:{symbol:string,date:string,buy:string,sell:string,qty:number,days:number,entry:number,exit:number,gross:number,cost:number,profit:number}[],
+  groups:(Totals&{dimension:string,key:string})[],
+  candidates:{run:number,symbol:string,kind:string,reason:string}[]
 }

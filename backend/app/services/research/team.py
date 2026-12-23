@@ -25,7 +25,7 @@ from app.services.service_values import SHANGHAI_TZ
 from .analysis import compact, portfolio, read_results, symbols, tool_evidence
 from .budget import Budget, BudgetExceeded, Options, stage
 from .events import digest
-from . import intelligence
+from . import intelligence, journal
 
 log = logging.getLogger(__name__)
 PROMPTS = {
@@ -74,6 +74,7 @@ def _refset(snapshot):
         if v
         and k
         in {
+            "feedback",
             "breadth",
             "market",
             "stocks",
@@ -85,7 +86,11 @@ def _refset(snapshot):
         }
     }
     for row in snapshot.get("feeds", []):
-        refs.update("E" + str(e["id"]) for e in row["events"])
+        refs.update(
+            "E" + str(e["id"])
+            for e in row["events"]
+            if e.get("stage") not in {"归档", "撤回", "证伪", "旧版本"}
+        )
         if row["used"]:
             refs.add(row["source"])
     refs.update(t["id"] for t in snapshot.get("tools", []) if t["ok"])
@@ -170,6 +175,16 @@ class Team:
             "notes": self.notes,
             "options": self.options.model_dump(),
         }
+        self.data["prompt_id"] = digest(
+            [
+                getattr(settings, "system_prompt", ""),
+                getattr(settings, "task_prompt", ""),
+                getattr(settings, "prompt_templates", {}),
+            ]
+        )[:12]
+        self.data["strategy"] = (
+            getattr(settings, "strategy_label", "") or self.data["prompt_id"]
+        )
         self.profile = digest(
             compact(
                 [
@@ -244,6 +259,7 @@ class Team:
             for k in ("mx_get_positions", "mx_get_balance", "mx_get_orders")
         }
         watch = self.read(client, "mx_get_self_selects")
+        self.data["observed_fills"] = journal.capture(accounts.get("mx_get_orders"))
         holdings = _safe_portfolio(accounts)
         self.snapshot["portfolio"] = holdings
         codes = symbols(
@@ -261,6 +277,7 @@ class Team:
             )
             if quotes:
                 self.snapshot["stocks"] = compact(quotes, 5000)
+                self.snapshot["industries"] = journal.industries(quotes)
             self.retrieve(codes)
         self.snapshot["as_of"] = datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds")
         self.previous = intelligence.context(self.snapshot, self.run_id, market)
@@ -307,12 +324,18 @@ class Team:
 
     def retrieve(self, codes):
         if self.options.memory:
-            result = memory_service.search_for_agent(keywords=codes[:8], limit=5)
-            self.snapshot["memory"] = [
-                dict(id=r["id"], content=r["content"][:350])
-                for r in result.get("items", [])
-            ]
+            result = memory_service.search_for_agent(
+                keywords=codes[:8] + ["【策略】", "【市场】", "【错误】", "【短期】"],
+                limit=40,
+            )
+            self.snapshot["memory"] = journal.rank_memory(
+                result.get("items", []), codes, datetime.now(SHANGHAI_TZ)
+            )
         with session_scope() as db:
+            if self.options.memory:
+                self.snapshot["feedback"] = journal.feedback(
+                    journal.attribution(db, limit=30), codes
+                )
             prior = {}
             for record in db.scalars(
                 select(ResearchRecord).order_by(ResearchRecord.run_id.desc()).limit(20)
@@ -332,6 +355,7 @@ class Team:
         self.snapshot["tools"] = tool_evidence(decision)
         data = read_results(decision)
         if not self.options.collaborate:
+            self.data["observed_fills"] = journal.capture(data.get("mx_get_orders"))
             self.snapshot["portfolio"] = _safe_portfolio(data)
             self.snapshot["as_of"] = datetime.now(SHANGHAI_TZ).isoformat(
                 timespec="seconds"

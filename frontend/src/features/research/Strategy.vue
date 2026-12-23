@@ -56,7 +56,10 @@
       <summary>{{label(key)}} · 行情摘录</summary><pre>{{record.snapshot[key] || '没有可用行情'}}</pre>
     </details>
     <details v-if="record.snapshot.memory?.length"><summary>关联经验 · {{record.snapshot.memory.length}} 条</summary>
-      <p v-for="m in record.snapshot.memory" :key="m.id">M{{m.id}}　{{m.content}}</p>
+      <p v-for="m in record.snapshot.memory" :key="m.id">M{{m.id}}　{{m.kind}} {{m.weight}}　{{m.content}}</p>
+    </details>
+    <details v-if="record.snapshot.feedback?.length"><summary>关联成交经验</summary>
+      <p v-for="f in record.snapshot.feedback" :key="f.symbol">{{f.symbol}}　{{f.count}} 组配对 · 亏损 {{f.losses}} 组 · 毛盈亏 {{money(f.gross)}}　{{f.reminder}}</p>
     </details>
     <details v-for="tool in record.snapshot.tools" :key="tool.id">
       <summary>{{tool.id}} · {{tool.tool}}　{{tool.ok?'读取成功':'读取失败'}}　{{tool.query}}</summary>

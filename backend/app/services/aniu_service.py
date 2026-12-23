@@ -1649,6 +1649,7 @@ class AniuService:
 
             settings = SimpleNamespace(**settings_snapshot)
             team = Team(run_id, settings, _emit, cancel_event)
+            team.data["strategy"] = f"schedule-{schedule_id}" if schedule_id else "manual-" + str(getattr(settings,"run_type","analysis"))
             token = scope.set(team.budget)
             track(run_id, team.budget)
             prefetched_context, prefetched_context_meta = (

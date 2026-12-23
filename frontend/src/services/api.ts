@@ -6,7 +6,7 @@ import {
   TOKEN_STORAGE_KEY,
 } from '../constants.ts'
 
-import type { RegimeHistory, Desk, EventPage, Options, RecordDetail, Usage } from '../features/research/types.ts'
+import type { EventTrail, Journal, RegimeHistory, Desk, EventPage, Options, RecordDetail, Usage } from '../features/research/types.ts'
 
 const API_PREFIX = '/api/aniu'
 const DEFAULT_TIMEOUT_MS = 20000
@@ -213,6 +213,12 @@ async function buildErrorMessage(response: Response): Promise<string> {
 export const api = {
   databaseHistory() {
     return request<import('../features/database/status.ts').History>(API_PREFIX + '/database/history')
+  },
+  journal(fee:number,slippage:number){
+    return request<Journal>(API_PREFIX+'/research/attribution?fee='+fee+'&slippage='+slippage)
+  },
+  eventReview(id:number, change?:{stage:string,revision:number,evidence:number[],reason:string}){
+    return request<EventTrail>(API_PREFIX+'/research/events/'+id+'/reviews',change?{method:'POST',body:JSON.stringify(change)}:{})
   },
   breadth(rows?:unknown[]) {
     return request<RegimeHistory>(API_PREFIX+'/research/breadth', rows ? {method:'POST',body:JSON.stringify(rows)} : {})

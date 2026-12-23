@@ -26,6 +26,7 @@
       </div>
     </div>
     <EventFeed v-if="tab==='events'" ref="feed"/>
+    <JournalView v-else-if="tab==='journal'" />
     <MarketStudy v-else-if="tab==='market'" />
     <Settings v-else-if="tab==='settings' && desk" :options="desk.options" @saved="desk.options=$event"/>
     <div v-else-if="!d && busy" class="rd-empty">正在读取研究记录…</div>
@@ -130,10 +131,12 @@ import Strategy from '@/features/research/Strategy.vue'
 import Metrics from '@/features/research/Metrics.vue'
 import ReplayLab from '@/features/research/ReplayLab.vue'
 import MarketStudy from '@/features/research/MarketStudy.vue'
+import JournalView from '@/features/research/JournalView.vue'
 const tabs=[
   {key:'agents',label:'Agent 协作',icon:Workflow},{key:'events',label:'情报中心',icon:Newspaper},
   {key:'market',label:'情绪周期',icon:ChartColumn},
   {key:'study',label:'策略研究',icon:ChartColumn},{key:'audit',label:'交易复盘',icon:History},
+  {key:'journal',label:'收益归因',icon:ChartColumn},
   {key:'settings',label:'运行配置',icon:Settings2},
 ]
 const tab=ref('agents'), id=ref(0), desk=ref<Desk>(), d=ref<RecordDetail>(), error=ref(''),busy=ref(false)
@@ -141,7 +144,7 @@ const feed=ref<InstanceType<typeof EventFeed>>()
 const selected=computed(()=>desk.value?.runs.find(r=>r.run_id===id.value))
 const performance=computed(()=>d.value?.snapshot.portfolio?.stats)
 const warning=computed(()=>d.value?.usage.stop || d.value?.blocked || d.value?.execution?.blocked_actions?.[0]?.reason)
-const showRecord=computed(()=>!['events','settings','market'].includes(tab.value))
+const showRecord=computed(()=>!['events','settings','market','journal'].includes(tab.value))
 let epoch=0, timer:number|undefined
 async function select(runId:number) {
   const seq=++epoch

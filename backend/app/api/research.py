@@ -24,6 +24,7 @@ from app.db.models import (
 )
 from app.services.research.budget import Budget, Options, live_reports, scope
 from app.services.research.events import evidence
+from app.services.research import journal, lifecycle
 from app.services.research.intelligence import Breadth, series, validation
 from app.db.models import MarketObservation
 from sqlalchemy.exc import IntegrityError
@@ -204,6 +205,8 @@ def shadow(run_id: int, payload: ShadowRequest, db: Session = Depends(get_db)):
             "watch",
             "market",
             "breadth",
+            "feedback",
+            "industries",
             "stocks",
             "memory",
             "prior",
@@ -278,3 +281,22 @@ def import_breadth(items: list[Breadth], db: Session = Depends(get_db)):
         db.rollback()
         raise HTTPException(409, "同一秒已有观测，整批未写入")
     return breadth(db)
+
+
+@router.get("/attribution")
+def attribution(
+    fee: float = Query(0, ge=0, le=500),
+    slippage: float = Query(0, ge=0, le=500),
+    db: Session = Depends(get_db),
+):
+    return journal.attribution(db, fee, slippage)
+
+
+@router.get("/events/{key}/reviews")
+def event_reviews(key: int, db: Session = Depends(get_db)):
+    return lifecycle.lifecycle(db, key)
+
+
+@router.post("/events/{key}/reviews")
+def review_event(key: int, payload: lifecycle.Judgment, db: Session = Depends(get_db)):
+    return lifecycle.transition(db, key, payload)
