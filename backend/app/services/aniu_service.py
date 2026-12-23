@@ -1649,6 +1649,7 @@ class AniuService:
 
             settings = SimpleNamespace(**settings_snapshot)
             team = Team(run_id, settings, _emit, cancel_event)
+            team.data["strategy"] = f"schedule-{schedule_id}" if schedule_id else "manual-" + str(getattr(settings,"run_type","analysis"))
             token = scope.set(team.budget)
             track(run_id, team.budget)
             prefetched_context, prefetched_context_meta = (
@@ -1803,6 +1804,9 @@ class AniuService:
                 finalized_answer = (
                     f"{finalized_answer}\n\n{backend_execution_report}".strip()
                 )
+                if team.snapshot.get("overview") is not None:
+                    from app.services.research.market_feed import summary as market_summary
+                    finalized_answer += "\n\n" + market_summary(team.snapshot["overview"])
                 decorated_final_answer = self._decorate_final_answer_with_sources(
                     finalized_answer,
                     prefetched_context_meta,
@@ -2208,6 +2212,14 @@ class AniuService:
             if team is not None:
                 try:
                     team.save()
+                    if (team.options.collaborate and team.options.auto_shadow and team.options.variants
+                            and team.data.get("plan_id") and team.data.get("execution")
+                            and not (cancel_event and cancel_event.is_set())):
+                        from app.services.research.variants import compare
+                        from app.db.database import session_scope as shadow_session
+
+                        with shadow_session() as shadow_db:
+                            compare(shadow_db,run_id,team.snapshot,team.settings,team.options,team.options.variants)
                 except Exception:
                     # A journal failure after submission must never re-run the trade.
                     logger.exception("Research trace unavailable for run %s", run_id)

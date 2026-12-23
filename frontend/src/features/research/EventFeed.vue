@@ -22,6 +22,7 @@
         <small>首次采集 {{formatTime(new Date(item.first_seen*1000).toISOString())}}
           <template v-if="item.related.length"> · {{item.related.map(label).join('、')}}同文</template>
         </small>
+        <EventReview :id="item.id" />
       </div>
       <div class="rd-end"><span :class="item.active && item.analyzed ? 'rd-good':'rd-warn'">
         {{!item.active?'旧版本':item.analyzed?'已分析':'待分析'}}</span><small v-if="item.important">来源标记重要</small></div>
@@ -32,6 +33,7 @@
   </section>
 </template>
 <script setup lang="ts">
+import EventReview from './EventReview.vue'
 import { ref, onMounted } from 'vue'
 import { api } from '@/services/api'
 import { getBeijingDateKey, formatTime } from '@/utils/formatters'

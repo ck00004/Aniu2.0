@@ -97,7 +97,7 @@ def test_backup_includes_uncheckpointed_wal_and_legacy_upgrade_is_idempotent(leg
     with closing(sqlite3.connect(legacy_db)) as c:
         assert c.execute(
             "SELECT version FROM schema_migrations ORDER BY id"
-        ).fetchall() == [("2.0.0",), ("2.0.1",)]
+        ).fetchall() == [("2.0.0",), ("2.0.1",), ("2.1.0",)]
         assert c.execute(
             "SELECT name,run_type,task_prompt FROM strategy_schedules ORDER BY id"
         ).fetchall() == [
@@ -346,3 +346,31 @@ def test_failed_recovery_keeps_scheduler_stopped_after_committed_schema(
         start.assert_not_called()
     assert snapshot(legacy_db)[0] == migrations.NUMBER
     assert len(backups(legacy_db)) == 1
+
+
+def test_upgrade_201_once_and_retain_research(legacy_db):
+    init_db()
+    with closing(sqlite3.connect(legacy_db)) as db:
+        db.executescript("""
+            DROP TABLE event_reviews;
+            DROP TABLE replay_records;
+            DROP TABLE market_observations;
+            DELETE FROM schema_migrations WHERE version='2.1.0';
+            UPDATE schema_meta SET value='2.0.1' WHERE key='schema_version';
+            PRAGMA user_version=20001;
+            INSERT OR REPLACE INTO research_config(id,options) VALUES(1,'{"collaborate":false}');
+        """)
+    n = len(backups(legacy_db))
+    init_db()
+    init_db()
+    assert len(backups(legacy_db)) == n + 1
+    with closing(sqlite3.connect(legacy_db)) as db:
+        assert db.execute(
+            "SELECT previous,version FROM schema_migrations ORDER BY id DESC LIMIT 1"
+        ).fetchone() == ("2.0.1", "2.1.0")
+        assert (
+            db.execute("SELECT options FROM research_config WHERE id=1").fetchone()[0]
+            == '{"collaborate":false}'
+        )
+        for table in ("event_reviews", "market_observations", "replay_records"):
+            assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0

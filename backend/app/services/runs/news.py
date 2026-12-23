@@ -14,6 +14,7 @@ from app.services.jin10_news_service import jin10_news_service
 from app.services.llm_service import llm_service
 from app.services.research.budget import BudgetExceeded, scope, stage
 from app.services.research.events import Feed
+from app.services.research.profiles import for_role
 
 from .sources import merge_prefetched_contexts
 
@@ -56,7 +57,7 @@ def prefetch_analysis_context(
                         target_day=current_time.date(),
                         current_time=current_time,
                         emit=_emit,
-                        settings=settings,
+                        settings=for_role(settings,scope.get().options,key) if scope.get() else settings,
                     ),
                 )
             except BudgetExceeded:

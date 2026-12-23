@@ -10,6 +10,7 @@ from datetime import datetime
 from sqlalchemy import func, select, update
 
 from app.db.database import session_scope
+from .lifecycle import states
 from app.db.models import NewsCheckpoint, NewsEvent
 
 OVERLAP = 600
@@ -191,6 +192,7 @@ class Feed:
                 )
                 .limit(12)
             ).all()
+            reviews = states(db, recent, self.cutoff)
             meta.update(
                 new_count=added - corrections,
                 revised_count=corrections,
@@ -198,7 +200,9 @@ class Feed:
                 item_count=total,
                 cached_count=total - len(rows),
                 cutoff=self.cutoff,
-                events=[evidence(r) for r in recent],
+                events=[
+                    dict(evidence(r), stage=reviews[r.id]["stage"]) for r in recent
+                ],
                 analysis_ids=self.ids[:200],
                 incremental=self.start is not None,
             )

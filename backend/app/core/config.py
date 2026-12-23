@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "Aniu"
+    gotdx_url: str = Field(default="", alias="ANIU_GOTDX_URL")
+    gotdx_token: str = Field(default="", alias="ANIU_GOTDX_TOKEN", repr=False)
+    mx_breadth: bool = Field(default=False, alias="ANIU_MX_BREADTH")
     api_prefix: str = "/api/aniu"
     sqlite_db_path: Path = Field(
         default=Path("./data/aniu.sqlite3"), alias="SQLITE_DB_PATH"

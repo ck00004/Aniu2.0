@@ -17,8 +17,8 @@ from app.db import legacy
 from app.db.models import Base
 
 log = logging.getLogger(__name__)
-VERSION = "2.0.1"
-NUMBER = 20001
+VERSION = "2.1.0"
+NUMBER = 20100
 RESEARCH = {
     "research_config",
     "news_events",
@@ -104,9 +104,10 @@ def _state(db):
     )
     number = db.execute("PRAGMA user_version").fetchone()[0]
     version = meta.get("schema_version")
-    if number not in (0, 20000, NUMBER) or version not in (
+    if number not in (0, 20000, 20001, NUMBER) or version not in (
         None,
         LEGACY_VERSION,
+        "2.0.1",
         "2.0.0",
         VERSION,
     ):
@@ -130,7 +131,7 @@ def _state(db):
         latest = db.execute(
             "SELECT version FROM schema_migrations ORDER BY id DESC LIMIT 1"
         ).fetchone()
-        if latest and latest[0] not in ("2.0.0", VERSION):
+        if latest and latest[0] not in ("2.0.0", "2.0.1", VERSION):
             raise MigrationError("unsupported_version", "迁移记录包含不支持的版本")
     else:
         latest = None
@@ -288,7 +289,12 @@ def _upgrade_201(conn, report):
     legacy.backfill_runs(conn, report)
 
 
-STEPS = (("2.0.0", _upgrade_200), (VERSION, _upgrade_201))
+def _upgrade_210(conn, report):
+    report("research", 82)
+    Base.metadata.create_all(bind=conn)
+
+
+STEPS = (("2.0.0", _upgrade_200), ("2.0.1", _upgrade_201), (VERSION, _upgrade_210))
 
 
 def _validate(db, before, protected):
@@ -328,9 +334,13 @@ def migrate(engine, path: Path, report):
             kind = "create" if fresh else "repair" if source == VERSION else "upgrade"
             previous = source
             for version, step in STEPS:
-                if version == "2.0.0" and source in ("2.0.0", VERSION):
+                if version == "2.0.0" and source in ("2.0.0", "2.0.1", VERSION):
                     if not set(Base.metadata.tables) <= tables:
                         _upgrade_200(conn, report)
+                    continue
+                if version == "2.0.1" and source in ("2.0.1", VERSION):
+                    # Repair incomplete older structures without replaying their history.
+                    _upgrade_201(conn, report)
                     continue
                 step(conn, report)
                 conn.exec_driver_sql(

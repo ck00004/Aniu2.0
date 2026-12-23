@@ -5,6 +5,8 @@
     <div>总仓位<b>{{percent(p?.ratio??null)}}</b></div>
     <div>前三大持仓合计<b>{{percent(p?.top3??null)}}</b></div>
   </div>
+  <MarketBoard v-if="record.snapshot.overview" :saved="record.snapshot.overview"/>
+  <p v-for="msg in record.snapshot.breadth_issues" :key="msg" class="rd-warn">{{msg}}</p>
   <section class="rd-surface">
     <h2>持仓快照</h2>
     <table v-if="p?.positions?.length">
@@ -19,6 +21,26 @@
     <p v-else>该轮没有可用的持仓明细。</p>
   </section>
   <section class="rd-surface">
+    <h2>决策档案</h2>
+    <div v-if="record.snapshot.breadth" class="rd-row">快照情绪　<strong>{{record.snapshot.breadth.phase}} · {{record.snapshot.breadth.score}}</strong>　{{record.snapshot.breadth.leader}}</div>
+    <p v-if="!record.dossiers?.length">本轮没有可归档的动作。</p>
+    <details v-for="doc in record.dossiers" :key="doc.id">
+      <summary>{{doc.id}}　{{doc.action}}　{{doc.symbol}}　{{doc.quantity||''}}　{{label(doc.status)}}</summary>
+      <p>{{doc.reason||'未提供独立理由'}}</p><p>关联依据　{{doc.evidence_ids.map(label).join(' · ')||'缺少可匹配的证据'}}</p>
+      <p>审查依据　{{doc.review_refs.map(label).join(' · ')||'无'}}</p>
+    </details>
+    <h2>持仓观察</h2>
+    <p class="rd-muted">按持仓快照统计，浮盈和浮亏为观察区间极值。下次复核为建议时间。</p>
+    <details v-for="(item,code) in record.tracking" :key="code">
+      <summary>{{code}}　{{item.latest?.stance||'待补充观点'}}　观察 {{item.days}} 天　高点 {{percent(item.peak)}}　低点 {{percent(item.trough)}}</summary>
+      <p v-if="item.origin?.length">剩余仓位最早建仓距今 {{item.held_days}} 天 · 按可见成交先进先出核对</p>
+      <p v-for="o in item.origin" :key="o.plan">{{o.time}}　{{o.plan}}　均价 {{o.price}} · 剩余 {{o.remaining}} 股　{{o.reason}}　{{o.evidence.map(label).join(' · ')}}</p>
+      <small v-if="!item.origin?.length">成交记录与当前数量尚未完整配对，建仓依据待核实。</small>
+      <p>初次假设　{{item.initial?.reason||'待补充'}}</p>
+      <p>最新判断　{{item.latest?.reason||'待补充'}}　失效条件　{{item.latest?.invalidate||'未知'}}</p>
+      <p>建议复核　{{item.next_check}}</p>
+      <table><tbody><tr v-for="x in item.timeline" :key="x.run"><td>#{{x.run}}</td><td>{{x.time}}</td><td>{{x.volume}} 股</td><td>{{x.stance}}</td><td>{{percent(x.ratio)}}</td></tr></tbody></table>
+    </details>
     <h2>逐股跟踪</h2>
     <article v-for="row in rows" :key="row.symbol" class="rd-observation">
       <div class="rd-row"><strong>{{row.symbol}}</strong>
@@ -39,7 +61,10 @@
       <summary>{{label(key)}} · 行情摘录</summary><pre>{{record.snapshot[key] || '没有可用行情'}}</pre>
     </details>
     <details v-if="record.snapshot.memory?.length"><summary>关联经验 · {{record.snapshot.memory.length}} 条</summary>
-      <p v-for="m in record.snapshot.memory" :key="m.id">M{{m.id}}　{{m.content}}</p>
+      <p v-for="m in record.snapshot.memory" :key="m.id">M{{m.id}}　{{m.kind}} {{m.weight}}　{{m.content}}</p>
+    </details>
+    <details v-if="record.snapshot.feedback?.length"><summary>关联成交经验</summary>
+      <p v-for="f in record.snapshot.feedback" :key="f.symbol">{{f.symbol}}　{{f.count}} 组配对 · 亏损 {{f.losses}} 组 · 毛盈亏 {{money(f.gross)}}　{{f.reminder}}</p>
     </details>
     <details v-for="tool in record.snapshot.tools" :key="tool.id">
       <summary>{{tool.id}} · {{tool.tool}}　{{tool.ok?'读取成功':'读取失败'}}　{{tool.query}}</summary>
@@ -49,6 +74,7 @@
 </template>
 <script setup lang="ts">
 import {computed} from 'vue'
+import MarketBoard from './MarketBoard.vue'
 import {money,tone,percent} from '@/components/overview/portfolio'
 import type { RecordDetail } from './types'
 import { label } from './display'

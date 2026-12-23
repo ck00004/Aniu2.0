@@ -107,7 +107,20 @@ def portfolio(data):
     )
     orders = account.build_orders_overview(data.get("mx_get_orders"))
     closed, excluded = _matched_samples(orders, positions, rows)
+    raw_positions = (positions or {}).get("data")
+    if isinstance(raw_positions, dict):
+        raw_positions = next(
+            (
+                raw_positions[k]
+                for k in ("posList", "rows", "data", "list")
+                if isinstance(raw_positions.get(k), list)
+            ),
+            None,
+        )
     return dict(
+        positions_known=isinstance(raw_positions, list)
+        and all(isinstance(r, dict) for r in raw_positions)
+        and len(rows) <= 80,
         assets=acct.get("total_assets"),
         cash=acct.get("cash_balance"),
         ratio=acct.get("total_position_ratio"),

@@ -6,7 +6,7 @@ import {
   TOKEN_STORAGE_KEY,
 } from '../constants.ts'
 
-import type { Desk, EventPage, Options, RecordDetail, Usage } from '../features/research/types.ts'
+import type { MarketReport, ObservationPreview, OrderAudit, Simulation, EventTrail, Journal, RegimeHistory, Desk, EventPage, Options, RecordDetail, Usage } from '../features/research/types.ts'
 
 const API_PREFIX = '/api/aniu'
 const DEFAULT_TIMEOUT_MS = 20000
@@ -213,6 +213,26 @@ async function buildErrorMessage(response: Response): Promise<string> {
 export const api = {
   databaseHistory() {
     return request<import('../features/database/status.ts').History>(API_PREFIX + '/database/history')
+  },
+  compareVariants(id:number){
+    return request<{ok:boolean,model:string}[]>(API_PREFIX+'/research/runs/'+id+'/compare',{method:'POST',timeoutMs:300000})
+  },
+  simulate(id:number,data:unknown){
+    return request<Simulation>(API_PREFIX+'/research/runs/'+id+'/replay',{method:'POST',body:JSON.stringify(data),timeoutMs:90000})
+  },
+  simulations(id:number){return request<Simulation[]>(API_PREFIX+'/research/runs/'+id+'/replays')},
+  historical(id:number,source:'gotdx'|'mx'){return request<{csv_text:string,gaps?:string[]}>(API_PREFIX+'/research/runs/'+id+'/historical?source='+source,{method:'POST',timeoutMs:100000})},
+  marketLookup(symbols:string[]){return request<MarketReport>(API_PREFIX+'/research/market/overview',{method:'POST',body:JSON.stringify({symbols}),timeoutMs:60000})},
+  breadthPreview(){return request<ObservationPreview>(API_PREFIX+'/research/breadth/preview',{method:'POST',timeoutMs:135000})},
+  orderAudit(){return request<OrderAudit>(API_PREFIX+'/research/order-audit',{method:'POST',timeoutMs:70000})},
+  journal(fee:number,slippage:number){
+    return request<Journal>(API_PREFIX+'/research/attribution?fee='+fee+'&slippage='+slippage)
+  },
+  eventReview(id:number, change?:{stage:string,revision:number,evidence:number[],reason:string}){
+    return request<EventTrail>(API_PREFIX+'/research/events/'+id+'/reviews',change?{method:'POST',body:JSON.stringify(change)}:{})
+  },
+  breadth(rows?:unknown[]) {
+    return request<RegimeHistory>(API_PREFIX+'/research/breadth', rows ? {method:'POST',body:JSON.stringify(rows)} : {})
   },
   research(before?: number) {
     return request<Desk>(API_PREFIX + '/research' + (before ? '?before='+before : ''))

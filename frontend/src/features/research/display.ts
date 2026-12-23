@@ -7,7 +7,7 @@ export const names: Record<string, string> = {
   BUY:'买入', SELL:'卖出', CANCEL:'撤单', MANAGE_SELF_SELECT:'调整自选', initial:'初始计划',
   required_tools:'数据补查', trade_consistency:'交易复核', self_select_consistency:'自选复核',
   empty:'无动作', current:'当前版本', withdrawn:'已撤回', superseded:'已替代', blocked:'已拦截',
-  filled:'已成交', failed:'失败', canceled:'已撤', partially_filled:'部分成交', canceled_partial:'部分成交后撤单',
+  collection:'研究采集',filled:'已成交', failed:'失败', canceled:'已撤', partially_filled:'部分成交', canceled_partial:'部分成交后撤单',
   unknown:'待确认', submitted:'已提交', cached:'已复用', fetch_failed:'获取失败', no_items:'无新增',
   fallback_raw_context:'已回退原文', ok:'已分析', llm_unavailable:'模型不可用', completed:'已结束'
 }

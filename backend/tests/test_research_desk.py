@@ -11,8 +11,6 @@ from test_automation_session import (
     _fake_run_result,
     _memory_read_call,
     _required_read_tool_calls,
-    create_test_client,
-    reset_db_state,
 )
 
 from app.db.database import session_scope
@@ -24,18 +22,6 @@ from app.services.research.budget import Budget, BudgetExceeded, Options, role, 
 from app.services.research.events import Feed
 from app.services.runs import news
 from app.services.service_values import SHANGHAI_TZ
-
-
-@pytest.fixture
-def api(monkeypatch, tmp_path):
-    with create_test_client(monkeypatch, tmp_path) as client:
-        assert client.get("/api/aniu/research").status_code == 401
-        token = client.post(
-            "/api/aniu/login", json={"password": "release-pass"}
-        ).json()["token"]
-        client.headers["Authorization"] = f"Bearer {token}"
-        yield client
-    reset_db_state()
 
 
 base = "/api/aniu/research"
