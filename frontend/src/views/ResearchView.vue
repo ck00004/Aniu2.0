@@ -1,0 +1,178 @@
+<template>
+  <div class="rd">
+    <header class="rd-row">
+      <h1>研究工作台</h1>
+      <span v-if="desk" class="rd-tag">{{desk.options.collaborate?'协作已启用':'标准模式'}}</span>
+      <div class="rd-right rd-row">
+        <select v-if="desk?.runs.length && showRecord" v-model.number="id" aria-label="选择研究记录" @change="select(id)">
+          <option v-for="run in desk.runs" :key="run.run_id" :value="run.run_id">
+            #{{run.run_id}}　{{formatMinuteTime(run.started_at)}} · {{run.run_type==='trade'?'交易':'分析'}} · {{run.assisted?'协作':'标准'}}
+          </option>
+        </select>
+        <button class="control" v-if="desk?.before && showRecord" @click="load(true)">更早记录</button>
+        <button class="control" @click="refresh" :disabled="busy" aria-label="刷新工作台"><RefreshCw :size="15"/>刷新</button>
+      </div>
+    </header>
+    <div class="rd-tabs" role="group" aria-label="工作台视图">
+      <button v-for="t in tabs" :key="t.key" :aria-pressed="tab===t.key" @click="tab=t.key">
+        <component :is="t.icon" :size="16"/>{{t.label}}
+      </button>
+    </div>
+    <div v-if="error" role="alert">{{error}}</div>
+    <div v-if="desk?.live.length" class="rd-live">
+      <div v-for="u in desk.live" :key="u.run_id" class="rd-row">
+        <span class="rd-dot"/>运行中 #{{u.run_id}}　{{u.seconds}} s　{{u.tokens.toLocaleString()}} Token　工具 {{u.tools}} 次
+        <span class="rd-muted">已返回　{{Object.keys(u.stages).map(label).join(' / ') || '等待响应'}}</span>
+      </div>
+    </div>
+    <EventFeed v-if="tab==='events'" ref="feed"/>
+    <Settings v-else-if="tab==='settings' && desk" :options="desk.options" @saved="desk.options=$event"/>
+    <div v-else-if="!d && busy" class="rd-empty">正在读取研究记录…</div>
+    <section v-else-if="!d" class="rd-surface rd-empty">
+      <Workflow :size="35"/><h2>暂无研究快照</h2>
+      <p>新版任务完成后会在这里显示。可前往配置开启多 Agent 协作，或查看事件档案。</p>
+      <button class="control" @click="tab='settings'">查看配置</button>
+    </section>
+    <template v-else>
+      <div class="rd-row rd-info">
+        <span>模型 {{d.model}}</span><span>策略版本 {{d.profile}}</span>
+        <span>快照 {{formatTime(d.snapshot.as_of)}}</span>
+        <span class="rd-right">{{d.options.collaborate?'多 Agent 协作':'标准分析'}} · {{label(selected?.status)}}</span>
+      </div>
+      <div v-if="warning" class="rd-block" role="status"><ShieldAlert :size="17"/>{{warning}}</div>
+      <template v-if="tab==='agents'">
+        <div class="rd-stats">
+          <div>本轮执行状态<b :class="warning?'rd-warn':'rd-good'">{{decisionStatus(d)}}</b>
+            <small>{{d.plan_id || '没有最终版本'}} · {{d.plans?.length || 0}} 项动作</small></div>
+          <div>运行用时<b>{{d.usage.seconds}} <em>秒</em></b><small>本轮上限 {{d.options.seconds}} 秒</small></div>
+          <div>模型总用量<b>{{d.usage.tokens.toLocaleString()}} <em>Token</em></b>
+            <small>预算 {{d.options.tokens.toLocaleString()}} · {{Object.values(d.usage.stages).some(m=>m.estimated)?'含估算':'按回执统计'}}</small></div>
+          <div>研究与决策工具<b>{{d.usage.tools}} <em>次</em></b><small>上限 {{d.options.tools}} 次</small></div>
+        </div>
+        <section class="rd-surface">
+          <div class="rd-row"><h2>研究意见</h2><span class="rd-muted">各角色独立读取同一快照，只有主决策可以生成执行草案。</span>
+            <button class="control rd-right" @click="tab='study'">查看依据 <ArrowUpRight :size="14"/></button>
+          </div>
+          <div class="rd-grid">
+            <article v-for="(key,i) in ['market','stocks','holdings']" :key="key">
+              <div class="rd-row"><span class="rd-index">0{{i+1}}</span><strong>{{label(key)}}</strong>
+                <span class="rd-right rd-muted">{{d.notes[key]?.summary?'只读':d.notes[key]?.error?'不可用':'未启用'}}</span>
+              </div>
+              <p>{{d.notes[key]?.summary || d.notes[key]?.error || '本轮未获得独立研究意见。'}}</p>
+              <small v-if="d.notes[key]?.risks?.length" class="rd-warn">{{d.notes[key].risks.join(' · ')}}</small>
+              <div class="rd-refs"><span v-for="ref in d.notes[key]?.evidence" :key="ref">{{label(ref)}}</span></div>
+            </article>
+          </div>
+          <div class="rd-grid rd-pair">
+            <article><div class="rd-row"><BrainCircuit :size="18"/><strong>策略决策</strong><span class="rd-right rd-muted">计划形成时</span></div>
+              <p class="rd-text">{{d.answer || '未获得决策结论。'}}</p></article>
+            <article><div class="rd-row"><ShieldCheck :size="18"/><strong>反方审查</strong>
+              <span class="rd-right rd-tag">{{d.review?label(d.review.verdict):d.blocked?'未放行':'未调用'}}</span></div>
+              <p>{{d.review?.summary || d.blocked || '协作模式下，仅对通过数据核验的写入草案调用复核。'}}</p>
+              <small v-for="risk in d.review?.risks" :key="risk" class="rd-warn">{{risk}}</small>
+              <div class="rd-refs" v-if="d.review"><span v-for="ref in d.review.evidence" :key="ref">{{label(ref)}}</span></div>
+            </article>
+          </div>
+        </section>
+        <Metrics :usage="d.usage"/>
+      </template>
+      <Strategy v-else-if="tab==='study'" :record="d"/>
+      <template v-else-if="tab==='audit'">
+        <section class="rd-surface">
+          <div class="rd-row"><h2>计划版本</h2><span class="rd-tag">{{decisionStatus(d)}}</span><small>仅记录当时决策，后续变化请核对委托。</small></div>
+          <div v-for="rev in d.revisions" :key="rev.revision" class="rd-rev">
+            <strong>V{{rev.revision}}　{{label(rev.stage)}}</strong>
+            <div><p v-for="(a,i) in rev.actions" :key="i">{{describe(a)}}　<small class="rd-inline">{{a.reason}}</small></p>
+            <span v-if="!rev.actions.length">无写入动作</span></div>
+            <span class="rd-end">{{label(rev.status)}}</span>
+          </div>
+          <h3>最新委托核对</h3>
+          <p>显示本地意图最后同步的状态，刷新此页不会向远端查询。委托数量不代表成交数量。</p>
+          <div v-for="(i,k) in d.intents" :key="k" class="rd-row rd-observation">
+            <strong>{{label(i.side.toUpperCase())}}</strong>
+            <span v-if="i.side!=='CANCEL'">{{i.symbol}} · 委托 {{i.quantity}} 股</span>
+            <small v-if="i.action_id">动作 #{{i.action_id}}</small>
+            <span>委托号 {{i.order_id || '待确认'}}</span><span>{{label(i.status.toLowerCase())}}</span>
+            <span class="rd-right">{{formatTime(i.updated_at)}}</span>
+          </div>
+          <p v-if="!d.intents.length">没有关联的交易意图记录。已提交的委托还需要核实成交。</p>
+        </section>
+        <section class="rd-surface">
+          <h2>账户已平仓样本</h2>
+          <p>根据该轮可见委托计算，按证券汇总，不含手续费。该统计不代表本轮策略收益。</p>
+          <div v-if="performance?.count" class="rd-stats">
+            <div>已平仓标的<b>{{performance.count}}</b></div><div>毛收益<b>{{money(performance.gross,true)}}</b></div>
+            <div>胜率<b>{{percent(performance.win_rate)}}</b></div><div>平均盈亏比<b>{{money(performance.payoff)}}</b></div>
+          </div>
+          <table v-if="performance?.count"><thead><tr><th>股票</th><th>股数</th><th>买入均价</th><th>卖出均价</th><th>盈亏</th><th>收益率</th></tr></thead>
+          <tbody><tr v-for="c in d.snapshot.portfolio?.closed" :key="c.symbol"><td>{{c.name}} {{c.symbol}}</td><td>{{c.volume}}</td>
+          <td>{{money(c.buy_price)}}</td><td>{{money(c.sell_price)}}</td><td :class="tone(c.profit)">{{money(c.profit,true)}}</td><td>{{percent(c.profit_ratio,true)}}</td></tr></tbody></table>
+          <p v-else>没有可验证的完整平仓记录。</p>
+          <p v-if="d.snapshot.portfolio?.excluded?.length" class="rd-warn">未纳入统计（成交记录不完整或存在歧义）　{{d.snapshot.portfolio.excluded.join('、')}}</p>
+        </section>
+        <ReplayLab :record="d" :key="d.run_id" @reload="reload"/>
+      </template>
+    </template>
+  </div>
+</template>
+<script setup lang="ts">
+import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { BrainCircuit, Workflow, Newspaper, ChartColumn, History, Settings2, RefreshCw, ShieldCheck, ArrowUpRight, ShieldAlert } from '@lucide/vue'
+import { api } from '@/services/api'
+import { formatMinuteTime,formatTime } from '@/utils/formatters'
+import { money, percent, tone } from '@/components/overview/portfolio'
+import { decisionStatus, describe, label } from '@/features/research/display'
+import type { Desk, RecordDetail } from '@/features/research/types'
+import EventFeed from '@/features/research/EventFeed.vue'
+import Settings from '@/features/research/Settings.vue'
+import Strategy from '@/features/research/Strategy.vue'
+import Metrics from '@/features/research/Metrics.vue'
+import ReplayLab from '@/features/research/ReplayLab.vue'
+const tabs=[
+  {key:'agents',label:'Agent 协作',icon:Workflow},{key:'events',label:'情报中心',icon:Newspaper},
+  {key:'study',label:'策略研究',icon:ChartColumn},{key:'audit',label:'交易复盘',icon:History},
+  {key:'settings',label:'运行配置',icon:Settings2},
+]
+const tab=ref('agents'), id=ref(0), desk=ref<Desk>(), d=ref<RecordDetail>(), error=ref(''),busy=ref(false)
+const feed=ref<InstanceType<typeof EventFeed>>()
+const selected=computed(()=>desk.value?.runs.find(r=>r.run_id===id.value))
+const performance=computed(()=>d.value?.snapshot.portfolio?.stats)
+const warning=computed(()=>d.value?.usage.stop || d.value?.blocked || d.value?.execution?.blocked_actions?.[0]?.reason)
+const showRecord=computed(()=>!['events','settings'].includes(tab.value))
+let epoch=0, timer:number|undefined
+async function select(runId:number) {
+  const seq=++epoch
+  id.value=runId;busy.value=true;error.value='';d.value=undefined
+  try{const record=await api.researchRun(runId);if(seq===epoch)d.value=record}
+  catch(e){if(seq===epoch)error.value=(e as Error).message}
+  finally{if(seq===epoch)busy.value=false}
+}
+async function reload(runId:number){if(runId===id.value)await select(runId)}
+async function load(older=false){
+  const seq=++epoch
+  busy.value=true;error.value=''
+  try{
+    const result=await api.research(older?desk.value?.before??undefined:undefined)
+    if(seq!==epoch)return
+    if(older) result.runs=[...(desk.value?.runs??[]),...result.runs]
+    desk.value=result
+    if(!older && result.runs.length)await select(result.runs[0].run_id)
+    if(!result.runs.length)d.value=undefined
+  }catch(e){if(seq===epoch)error.value=(e as Error).message}
+  finally{if(seq===epoch)busy.value=false}
+}
+function refresh(){if(tab.value==='events')void feed.value?.refresh();else void load()}
+onMounted(()=>{
+  void load()
+  timer=window.setInterval(async()=>{
+    if(!desk.value || document.hidden||busy.value)return
+    try{const live=await api.live()
+      const finished=desk.value.live.length && !live.length
+      desk.value.live=live
+      if(finished && tab.value==='agents')void load()
+    }catch{ /* A manual reload displays network errors. */ }
+  },6000)
+})
+onUnmounted(()=>{epoch++;window.clearInterval(timer)})
+</script>
+<style src="../styles/research.css"></style>

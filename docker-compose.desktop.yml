@@ -1,0 +1,4 @@
+# Backwards-compatible override for existing two-file Compose commands.
+services:
+  aniu:
+    image: aniu:2.0.1

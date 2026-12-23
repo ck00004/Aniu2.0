@@ -1,0 +1,105 @@
+.dashboard {
+  --cash: #798cf2;
+  --quiet: #8e99aa;
+  display: grid;
+  gap: 18px;
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+}
+.dashboard :is(h1,h2) { margin: 0; font-weight: 600 }
+.dashboard h1 { font-size: 23px; letter-spacing: .03em }
+.dashboard h2 { display: flex; align-items: center; gap: 9px; font-size: 15px }
+.dashboard h2 svg { color: var(--accent) }
+.dashboard .gain { color: var(--gain) }
+.dashboard .loss { color: var(--loss) }
+.dashboard .surface { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); min-width: 0 }
+.overview-heading, .overview-heading .date, .account-warnings, .footer-line, .balance, .runtime-title, .success, .periods, .table-tools, .tabs-ledger, .stock-search, .last-run { display: flex; align-items: center }
+.overview-heading { gap: 15px; margin-bottom: 3px }
+.overview-heading .date { margin-left: auto; gap: 8px; color: #aab4c0; font-size: 13px }
+.overview-heading .age, .overview-heading .opened { font-size: 12px; color: var(--quiet) }
+.overview-heading .opened { padding-left: 15px; border-left: 1px solid #353b44 }
+.spinning { animation: spin .8s infinite linear }
+.account-warnings { padding: 10px 14px; gap: 10px; border-radius: 7px; font-size: 13px; background: #392d19; color: #f1c68a; overflow-wrap: anywhere }
+.summary-row { display: grid; grid-template-columns: 1.17fr 1fr 1fr; gap: 18px }
+.summary-row .surface { display: flex; flex-direction: column; padding: 21px clamp(19px, 1.65vw, 30px) 17px; min-height: 252px }
+.dashboard .capital { position: relative; overflow: hidden; background: linear-gradient(122deg, #182729 0%, #142222 61%, #142022); border-color: #2b4242 }
+.contours { position: absolute; right: -2%; top: -7%; width: 54%; stroke: #57eab8; fill: none; stroke-width: .65; opacity: .24; mask-image: linear-gradient(65deg, transparent 27%, black 85%) }
+.capital > :not(svg) { position: relative }
+.asset-label { color: #c3d6d5; font-weight: 500 }
+.asset-label span, .sub small { font-size: 12px; font-weight: 400; color: #95aaa9; margin-left: 4px }
+.total { display: flex; align-items: baseline; gap: 8px; font-size: clamp(30px, 2.5vw, 42px); font-weight: 620; letter-spacing: -.035em; line-height: 1.3; margin-top: 4px; color: #f6fffc }
+.total span { color: #c4d5d3; font-size: .7em }
+.returns { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: auto 0; padding: 14px 0 17px }
+.returns > div { display: grid; gap: 2px }
+.sub { color: #a4b5b7; font-size: 13px }
+.returns strong { font-size: clamp(17px, 1.35vw, 23px); line-height: 1.3; font-weight: 580 }
+.returns span { font-size: 13px }
+.footer-line { justify-content: space-between; color: var(--quiet); font-size: 12px; gap: 9px; flex-wrap: wrap; padding-top: 14px; border-top: 1px solid #ffffff14 }
+.footer-line b, .last-run b { margin-left: 5px; color: #d1d8df; font-weight: 500 }
+.balance { flex: 1; gap: clamp(22px, 2.8vw, 54px); padding: 14px 0 18px; justify-content: center }
+.ring { position: relative; width: clamp(117px, 9.2vw, 148px); aspect-ratio: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; font-size: 12px; color: var(--muted) }
+.ring svg { position: absolute; inset: 0; width: 100%; height: 100%; fill: none; stroke-width: 11 }
+.ring strong { font-weight: 600; font-size: clamp(17px, 1.36vw, 22px); color: var(--text) }
+.legend { display: grid; gap: 15px }
+.legend span { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 13px }
+.legend span::before { content: ""; width: 8px; height: 8px; background: var(--accent); border-radius: 2px }
+.legend > div + div span::before { background: var(--cash) }
+.legend b { display: block; margin-top: 3px; font-size: 17px; font-weight: 550 }
+.runtime-title, .success, .table-tools { justify-content: space-between }
+.periods { background: #0f1318; border-radius: 7px; padding: 3px; margin: -4px 0 }
+.periods button { background: transparent; color: var(--muted); border: none; border-radius: 5px; padding: 3px 10px; font-size: 12px }
+.periods button[aria-pressed=true] { background: #29313a; color: var(--text) }
+.periods button:hover { color: white }
+.runtime-metrics { display: flex; justify-content: space-between; margin: auto 0; padding: 22px 0 12px }
+.runtime-metrics span, .success { color: var(--muted); font-size: 13px }
+.runtime-metrics strong { display: block; margin-top: 4px; font-size: 25px; line-height: 1.25; font-weight: 550 }
+.success b { color: var(--accent); font-weight: 500 }
+.dashboard .track { display: block; height: 5px; background: #2a323c; border-radius: 4px; overflow: hidden }
+.dashboard .track > * { display: block; height: 100%; background: var(--accent); border-radius: inherit }
+.runtime .track { margin: 8px 0 21px }
+.holdings { overflow: hidden }
+.table-tools { height: 62px; padding: 0 23px }
+.tabs-ledger { height: 100%; gap: 30px }
+.tabs-ledger button, .sort { display: inline-flex; align-items: center; background: none; padding: 0; border: none; color: var(--muted) }
+.tabs-ledger button { gap: 8px; position: relative; font-size: 15px; height: 100%; font-weight: 550 }
+.tabs-ledger button span { font-size: 12px; background: #ffffff0a; padding: 1px 7px; border-radius: 5px }
+.tabs-ledger button:hover, .sort:hover { color: var(--text) }
+.tabs-ledger button[aria-pressed=true] { color: var(--accent) }
+.tabs-ledger button[aria-pressed=true] span { background: #63e6bd15 }
+.tabs-ledger button[aria-pressed=true]::after { content: ""; background: var(--accent); position: absolute; inset: auto 0 0; height: 2px }
+.stock-search { padding: 0 10px; height: 32px; gap: 9px; font-size: 13px; background: #0f1318; border: 1px solid #2c323a; border-radius: 7px; color: var(--quiet) }
+.stock-search:focus-within { border-color: var(--accent) }
+.stock-search input { background: none; color: var(--text); border: none; outline: none; padding: 0; width: 163px }
+.stock-search input::placeholder { color: #8993a2 }
+.table-scroll { overflow: auto; max-height: max(330px, 51vh) }
+.holdings table { width: 100%; white-space: nowrap; font-size: 14px; border-spacing: 0; text-align: right }
+.holdings :is(th,td) { padding: 11px 14px; font-weight: 500; line-height: 1.5 }
+.holdings th:first-child { text-align: left; padding-left: 24px }
+.holdings :is(th,td):last-child { padding-right: 24px }
+.holdings thead th { position: sticky; z-index: 1; top: 0; background: #1c2129; color: var(--muted); font-size: 12px; font-weight: 400; padding-block: 10px }
+.sort { gap: 5px }
+.sort svg { color: #707f90 }
+th:not([aria-sort=none]) .sort svg { color: var(--accent) }
+.holdings tr + tr > * { border-top: 1px solid #262c34 }
+.holdings tbody tr:hover { background: #ffffff04 }
+.holdings small { display: block; color: var(--quiet); margin-top: 2px; font-size: 12px; font-weight: 400 }
+.holdings tbody th { font-weight: 540 }
+.weight { display: inline-flex; align-items: center; justify-content: space-between; width: clamp(110px, 9vw, 150px); gap: 10px }
+.weight .track { flex: 1; max-width: 74px }
+.weight .track > * { background: #7d9bff }
+.order-state { background: var(--raised); color: #c9d1de; padding: 4px 9px; border-radius: 5px; font-size: 12px }
+.order-state.filled { color: var(--accent); background: var(--accent-soft) }
+.ledger-empty { display: grid; justify-items: center; align-content: center; color: var(--muted); gap: 12px; padding: 57px 0 }
+.ledger-empty svg { color: #526271 }
+.last-run { padding: 17px 22px; gap: clamp(12px, 1.6vw, 32px); color: var(--muted); font-size: 12px; flex-wrap: wrap }
+.last-run h2 { color: var(--text); font-size: 14px }
+.last-status { padding: 3px 8px; border-radius: 5px; background: var(--raised) }
+.last-status.completed { color: var(--accent); background: var(--accent-soft) }
+.last-status.failed { color: var(--gain); background: #ff717d12 }
+.last-run a { margin-left: auto; display: inline-flex; align-items: center; gap: 5px; color: var(--accent); text-decoration: none; font-size: 13px }
+@media (max-width: 1210px) {
+  .dashboard, .summary-row { gap: 12px }
+  .dashboard .summary-row .surface { padding: 17px 16px 14px }
+  .holdings :is(th,td) { padding-inline: 9px }
+  .periods button { padding-inline: 7px }
+  .last-run { gap: 13px }
+}

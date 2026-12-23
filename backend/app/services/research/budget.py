@@ -1,0 +1,196 @@
+"""One shared budget across news threads, research, corrections and action review."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import Lock
+from time import monotonic
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.services.token_estimator import estimate_messages_tokens, estimate_text_tokens
+
+
+class Options(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    collaborate: bool = False
+    incremental: bool = True
+    parallel: bool = True
+    memory: bool = True
+    seconds: int = Field(900, ge=30, le=5400)
+    tokens: int = Field(500000, ge=2048, le=5000000)
+    tools: int = Field(100, ge=5, le=500)
+    repeats: int = Field(5, ge=2, le=50)
+    max_age: int = Field(300, ge=15, le=1800)
+    max_orders: int = Field(5, ge=1, le=50)
+    effort: Literal["low", "medium", "high", "max"] = "medium"
+
+
+class BudgetExceeded(RuntimeError):
+    pass
+
+
+scope: ContextVar[Budget | None] = ContextVar("agent_budget", default=None)
+role: ContextVar[str] = ContextVar("agent_role", default="strategy")
+
+
+@contextmanager
+def stage(name):
+    token = role.set(name)
+    try:
+        yield
+    finally:
+        role.reset(token)
+
+
+class Budget:
+    def __init__(self, options: Options, cancel=None):
+        self.options, self.cancel = options, cancel
+        self.start = monotonic()
+        self.snapshot_start = None
+        self.lock = Lock()
+        self.cost = self.calls = self.reserved = 0
+        self.repetitions = {}
+        self.metrics = {}
+        self.stop = None
+
+    def check(self):
+        if self.cancel is not None and self.cancel.is_set():
+            from app.services.llm_service import LLMStreamCancelled
+
+            raise LLMStreamCancelled("运行已被用户中止。")
+        if monotonic() - self.start >= self.options.seconds:
+            self.stop = "超出任务时间预算"
+        if self.cost > self.options.tokens:
+            self.stop = "超出任务 Token 预算"
+        if self.stop:
+            raise BudgetExceeded(self.stop)
+
+    def before_execution(self):
+        self.check()
+        if (
+            self.snapshot_start is not None
+            and monotonic() - self.snapshot_start >= self.options.max_age
+        ):
+            self.stop = "研究快照超过有效期，需重新核验"
+            raise BudgetExceeded(self.stop)
+
+    def tool(self, name, args):
+        import json
+
+        with self.lock:
+            self.check()
+            if self.calls >= self.options.tools:
+                self.stop = "超出工具调用预算"
+            # Never replay cached responses for time-sensitive account or order reads.
+            if name in (
+                "mx_query_market",
+                "mx_search_news",
+                "mx_screen_stocks",
+                "memory_read",
+            ):
+                key = (name, json.dumps(args, ensure_ascii=False, sort_keys=True))
+                self.repetitions[key] = self.repetitions.get(key, 0) + 1
+                if self.repetitions[key] > self.options.repeats:
+                    self.stop = f"同参数调用过多，已中止 {name}"
+            self.check()
+            self.calls += 1
+
+    def transport(self, send, **kwargs):
+        import json
+
+        body = kwargs["payload"]
+        estimate = estimate_messages_tokens(body.get("messages", []))
+        if body.get("tools"):
+            estimate += estimate_text_tokens(
+                json.dumps(body["tools"], ensure_ascii=False)
+            )
+        with self.lock:
+            self.check()
+            if self.cost + self.reserved + estimate > self.options.tokens:
+                self.stop = "剩余 Token 预算不足以发送下一次请求"
+                raise BudgetExceeded(self.stop)
+            self.reserved += estimate
+        start = monotonic()
+        kwargs["timeout_seconds"] = min(
+            kwargs["timeout_seconds"],
+            max(1, int(self.options.seconds - (start - self.start))),
+        )
+        response = None
+        try:
+            response = send(**kwargs)
+            return response
+        finally:
+            usage = (response or {}).get("usage") or {}
+            try:
+                used = int(usage.get("total_tokens") or 0) or sum(
+                    int(usage.get(k) or 0)
+                    for k in ("prompt_tokens", "completion_tokens")
+                )
+            except (TypeError, ValueError, AttributeError):
+                used = 0
+            value = (
+                used
+                if used > 0
+                else estimate
+                + estimate_text_tokens(
+                    json.dumps((response or {}).get("choices", []), ensure_ascii=False)
+                )
+            )
+            with self.lock:
+                self.reserved -= estimate
+                self.cost += value
+                metric = self.metrics.setdefault(
+                    role.get(),
+                    dict(
+                        requests=0,
+                        ms=0,
+                        tokens=0,
+                        estimated=False,
+                        failures=0,
+                        efforts=[],
+                    ),
+                )
+                metric["requests"] += 1
+                metric["ms"] += round((monotonic() - start) * 1000)
+                metric["tokens"] += value
+                metric["estimated"] |= used <= 0
+                metric["failures"] += int(response is None)
+                effort = body.get("reasoning_effort") or "default"
+                if effort not in metric["efforts"]:
+                    metric["efforts"].append(effort)
+
+    def report(self):
+        with self.lock:
+            return dict(
+                seconds=round(monotonic() - self.start, 2),
+                tokens=self.cost,
+                tools=self.calls,
+                stages=dict(self.metrics),
+                stop=self.stop,
+            )
+
+
+def transport(send, **kwargs):
+    budget = scope.get()
+    return budget.transport(send, **kwargs) if budget else send(**kwargs)
+
+
+# Runs already serialize inside AniuService. This registry stores only live counters.
+_live: dict[int, Budget] = {}
+_live_lock = Lock()
+
+
+def track(run_id: int, budget: Budget | None):
+    with _live_lock:
+        if budget:
+            _live[run_id] = budget
+        else:
+            _live.pop(run_id, None)
+
+
+def live_reports():
+    with _live_lock:
+        return [dict(run_id=rid, **b.report()) for rid, b in _live.items()]

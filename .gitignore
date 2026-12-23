@@ -1,0 +1,84 @@
+# ── Runtime / secrets ──────────────────────────────────
+backend/.env
+backend/.env.local
+/.env.docker
+/.env
+backend/data/*.db
+backend/data/*.sqlite
+backend/data/*.sqlite3
+**/migration_backups/
+**/*.bak-*
+**/*.sqlite3
+**/*.db
+**/*.sqlite
+**/*.db-wal
+**/*.db-shm
+**/*.sqlite*-wal
+**/*.sqlite*-shm
+backend/data/*-wal
+backend/data/*-shm
+backend/data/*-journal
+backend/data/jwt_secret.txt
+**/migration_backups/*.partial
+
+# ── Python ────────────────────────────────────────────
+backend/.venv/
+backend/.devdata/
+backend/.pytest_cache/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# ── Node / Frontend ───────────────────────────────────
+frontend/node_modules/
+frontend/dist/
+
+# ── Lint / Format ─────────────────────────────────────
+.ruff_cache/
+
+# ── IDE / Editor ──────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ── OS ────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── OpenCode working dir ──────────────────────────────
+.opencode/
+
+# ── Logs ──────────────────────────────────────────────
+*.log
+
+# ── Test / coverage / temp ────────────────────────────
+.coverage
+.coverage.*
+coverage/
+htmlcov/
+.pytest_cache/
+tmp/
+temp/
+
+# ── Docker / image artifacts ──────────────────────────
+*.tar
+*.tar.gz
+*.tgz
+
+# Local runtime data
+/data/
+backend/data/chat_uploads/
+backend/data/skill_workspace/
+
+# Local tool config
+.claude/
+
+# Local notes / scratch files
+/*.local.md
+
+# Personal local scripts
+/dev.bat
+/setup.bat

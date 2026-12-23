@@ -1,0 +1,66 @@
+:root {
+  --bg: #0c0f13;
+  --surface: #15191f;
+  --raised: #1c222a;
+  --line: #282e36;
+  --muted: #94a0b1;
+  --text: #edf1f6;
+  --accent: #63e6bd;
+  --accent-soft: #192f2b;
+  --gain: #ff717d;
+  --loss: #4dd6a2;
+  --radius: 13px;
+  font: 14px/1.5 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  font-variant-numeric: tabular-nums;
+  background: var(--bg);
+  color: var(--text);
+  color-scheme: dark;
+  accent-color: var(--accent);
+  -webkit-font-smoothing: antialiased;
+}
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px }
+button { color: inherit }
+svg.lucide { stroke-width: 1.8; flex-shrink: 0 }
+.icon-button, .button.primary, .control {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.icon-button { color: var(--muted); background: none; width: 32px; height: 32px; padding: 0 }
+.control { background: var(--raised); border-color: #323a45; height: 34px; padding: 0 13px }
+.icon-button:hover, .control:hover:enabled { color: white; background: #252d36 }
+.control:disabled { opacity: .65; cursor: default }
+.button.primary { background: var(--accent); color: #0c211d; font-weight: 650 }
+.button.primary:hover:enabled { background: #82f2cf }
+.workspace .section-kicker { display: none }
+.workspace .panel-head h2 { font-size: 18px; letter-spacing: .02em; font-weight: 600 }
+.workspace .field input:focus, .workspace .field textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px #63e6bd10 }
+.workspace .field input:not([type=checkbox]), .workspace .field textarea { background: #101419; border-radius: 7px; border-color: #303742 }
+.workspace .field-help { font-size: 12px; line-height: 1.6 }
+.workspace .field input[type=checkbox] { width: 17px; height: 17px; margin: 0 }
+.workspace .chat-panel, .workspace .run-grid-panel, .workspace .analysis-panel { margin: 0 }
+.workspace .chat-session-sidebar, .workspace .chat-conversation { background: #101419; border-radius: 9px; border-color: var(--line) }
+.workspace .chat-workspace { --chat-pane-height: max(540px, calc(100dvh - 224px)) }
+.workspace .schedule-overview-card, .workspace .metric-card, .workspace .task-row { border-radius: 9px; background: var(--raised) }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0s !important; animation-duration: .01ms !important }
+}
+
+.workspace .panel-head-actions { display: flex; gap: 10px; align-items: center }
+.workspace .task-card, .workspace .task-card.is-active { background: #191e25; border-color: #303741 }
+.workspace .task-card.is-active { border-color: #3b695c }
+.workspace .task-time-preset.active { color: var(--accent); background: var(--accent-soft); border-color: #3b695c }
+.workspace .schedule-overview-card strong { font-size: 13px; margin: 6px 0 }
+.workspace .next-run-info { background: #101419; border-color: var(--line) }
+.workspace .memories-tab-button, .workspace .memories-search-input { border-radius: 8px }
+.workspace .memories-panel .panel-head { margin-bottom: 0 }
+.workspace .settings-panel .field-help { margin: 0 }
+.workspace .settings-panel .field { gap: 6px }
+.workspace .settings-right { gap: 16px }
+.workspace .settings-panel input:not([type=checkbox]) { padding: 10px 12px }
+.config-group { margin: 0; font-size: 14px; color: var(--accent); font-weight: 550 }

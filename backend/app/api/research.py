@@ -1,0 +1,252 @@
+"""Authenticated research projections. Shadow analysis never loads a trading client."""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from types import SimpleNamespace
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session
+
+from app.core.auth import get_current_user
+from app.db.database import get_db
+from app.db.models import (
+    AppSettings,
+    NewsEvent,
+    ResearchConfig,
+    ResearchRecord,
+    ShadowRecord,
+    StrategyRun,
+    TradeIntent,
+)
+from app.services.research.budget import Budget, Options, live_reports, scope
+from app.services.research.events import evidence
+from app.services.research.team import opinion, options_for
+from app.services.service_values import SHANGHAI_TZ, _assume_utc
+
+router = APIRouter(prefix="/research", dependencies=[Depends(get_current_user)])
+
+
+class ShadowRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    strategy: str = Field(min_length=2, max_length=2000)
+    model: str = Field(default="", max_length=128)
+
+
+@router.put("/options")
+def update_options(payload: Options, db: Session = Depends(get_db)) -> Options:
+    db.merge(ResearchConfig(id=1, options=payload.model_dump()))
+    db.commit()
+    return payload
+
+
+@router.get("/live")
+def live():
+    return live_reports()
+
+
+@router.get("/events")
+def events(
+    day: date | None = None,
+    source: Literal["cls", "jin10"] | None = None,
+    q: str = Query("", max_length=100),
+    before: int | None = None,
+    history: bool = False,
+    db: Session = Depends(get_db),
+):
+    label = (day or datetime.now(SHANGHAI_TZ).date()).isoformat()
+    E = NewsEvent
+    filters = [E.day == label]
+    if not history:
+        filters.append(E.active.is_(True))
+    if q.strip():
+        filters.append(
+            or_(
+                E.title.contains(q.strip(), autoescape=True),
+                E.content.contains(q.strip(), autoescape=True),
+            )
+        )
+    counts = dict(
+        db.execute(
+            select(E.source, func.count()).where(*filters).group_by(E.source)
+        ).all()
+    )
+    if source:
+        filters.append(E.source == source)
+    if before is not None:
+        filters.append(E.id < before)
+    rows = list(db.scalars(select(E).where(*filters).order_by(E.id.desc()).limit(81)))
+    matched = {}
+    if rows:
+        for fingerprint, origin in db.execute(
+            select(E.fingerprint, E.source).where(
+                E.day == label,
+                E.active.is_(True),
+                E.fingerprint.in_([r.fingerprint for r in rows]),
+            )
+        ):
+            matched.setdefault(fingerprint, set()).add(origin)
+    return dict(
+        day=label,
+        counts=counts,
+        before=rows[79].id if len(rows) > 80 else None,
+        items=[
+            dict(
+                evidence(r),
+                first_seen=r.first_seen,
+                content=r.content,
+                active=r.active,
+                analyzed=r.analyzed,
+                related=sorted(matched.get(r.fingerprint, set()) - {r.source}),
+            )
+            for r in rows[:80]
+        ],
+    )
+
+
+@router.get("")
+def research(before: int | None = None, db: Session = Depends(get_db)):
+    R, S = ResearchRecord, StrategyRun
+    stmt = select(
+        R.run_id,
+        R.model,
+        R.profile,
+        S.status,
+        S.run_type,
+        S.started_at,
+        func.json_extract(R.payload, "$.execution.overall_status").label("outcome"),
+        func.json_extract(R.payload, "$.usage.tokens").label("tokens"),
+        func.json_extract(R.payload, "$.options.collaborate").label("assisted"),
+    ).join(S, S.id == R.run_id)
+    if before is not None:
+        stmt = stmt.where(R.run_id < before)
+    rows = db.execute(stmt.order_by(R.run_id.desc()).limit(51)).mappings().all()
+    return dict(
+        options=options_for(db),
+        live=live_reports(),
+        before=rows[49]["run_id"] if len(rows) > 50 else None,
+        runs=[{**r, "started_at": _assume_utc(r["started_at"])} for r in rows[:50]],
+    )
+
+
+@router.get("/runs/{run_id}")
+def snapshot(run_id: int, db: Session = Depends(get_db)):
+    record = db.get(ResearchRecord, run_id)
+    if not record:
+        raise HTTPException(404, "没有该轮研究记录")
+    intents = list(
+        db.scalars(
+            select(TradeIntent)
+            .where(TradeIntent.run_id == run_id)
+            .order_by(TradeIntent.id)
+        )
+    )
+    shadows = list(
+        db.scalars(
+            select(ShadowRecord)
+            .where(ShadowRecord.run_id == run_id)
+            .order_by(ShadowRecord.id.desc())
+            .limit(10)
+        )
+    )
+    return dict(
+        **record.payload,
+        run_id=run_id,
+        model=record.model,
+        profile=record.profile,
+        shadows=[
+            dict(
+                id=s.id,
+                model=s.model,
+                strategy=s.strategy,
+                result=s.result,
+                created_at=_assume_utc(s.created_at),
+            )
+            for s in shadows
+        ],
+        intents=[
+            dict(
+                symbol=t.symbol,
+                side=t.side,
+                status=t.status,
+                quantity=t.quantity,
+                order_id=t.symbol if t.side == "CANCEL" else t.provider_order_id,
+                action_id=t.action_id,
+                updated_at=_assume_utc(t.updated_at),
+            )
+            for t in intents
+        ],
+    )
+
+
+@router.post("/runs/{run_id}/shadow")
+def shadow(run_id: int, payload: ShadowRequest, db: Session = Depends(get_db)):
+    rec = db.get(ResearchRecord, run_id)
+    if not rec:
+        raise HTTPException(404, "没有该轮研究记录")
+    frozen = rec.payload.get("snapshot", {})
+    if not frozen.get("as_of") or not rec.payload.get("options", {}).get("collaborate"):
+        raise HTTPException(409, "请选择含独立研究快照的协作任务")
+    # Exclude later tool reads, conclusions, actual orders and review from the baseline.
+    inputs = {
+        k: v
+        for k, v in frozen.items()
+        if k
+        in {
+            "as_of",
+            "feeds",
+            "watch",
+            "market",
+            "stocks",
+            "memory",
+            "prior",
+            "portfolio",
+            "missing",
+        }
+    }
+    cfg = db.scalar(select(AppSettings).limit(1))
+    if not cfg or not cfg.llm_base_url or not cfg.llm_api_key:
+        raise HTTPException(409, "尚未配置模型")
+    settings = SimpleNamespace(
+        **{
+            k: getattr(cfg, k)
+            for k in (
+                "llm_model",
+                "llm_base_url",
+                "llm_api_key",
+                "llm_thinking_enabled",
+                "llm_reasoning_effort",
+            )
+        }
+    )
+    options = options_for(db)
+    model = payload.model or settings.llm_model
+    db.rollback()
+    budget = Budget(options)
+    token = scope.set(budget)
+    try:
+        result = opinion(
+            "shadow",
+            inputs,
+            settings,
+            options,
+            model=model,
+            instruction=payload.strategy,
+        )
+        budget.check()
+    except Exception as exc:
+        raise HTTPException(
+            502, "影子研究未完成或输出未通过证据校验，未生成记录"
+        ) from exc
+    finally:
+        scope.reset(token)
+    result["usage"] = budget.report()
+    row = ShadowRecord(
+        run_id=run_id, model=model, strategy=payload.strategy, result=result
+    )
+    db.add(row)
+    db.commit()
+    return {"id": row.id, "result": result}

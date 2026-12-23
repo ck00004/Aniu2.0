@@ -1,0 +1,299 @@
+"""从后端动作记录生成机器可读报告和最终答复中的执行说明。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+
+def build_execution_report_payload(
+    *,
+    decision: dict[str, Any],
+    executed_actions: list[dict[str, Any]],
+    blocked_write_drafts: list[dict[str, Any]],
+    execution_summary: dict[str, Any] | None,
+    planned_actions: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """补丁 D：结构化执行报告（机器可读，供前端执行卡片渲染）。
+
+    与 _build_backend_execution_report（文本版）同源同口径；状态枚举：
+    SUBMITTED / VERIFIED / NOOP / UNKNOWN / NOT_CALLED / BLOCKED_MISSING_DATA。
+    """
+    trades: list[dict[str, Any]] = []
+    cancels: list[dict[str, Any]] = []
+    self_selects: list[dict[str, Any]] = []
+    for item in executed_actions:
+        action = str(item.get("action") or "").upper()
+        if action in {"BUY", "SELL"}:
+            trades.append(
+                {
+                    "symbol": str(item.get("symbol") or ""),
+                    "action": action,
+                    "quantity": int(item.get("quantity") or 0),
+                    "status": "SUBMITTED",
+                }
+            )
+        elif action == "CANCEL":
+            cancels.append(
+                {
+                    "order_id": str(item.get("order_id") or ""),
+                    "stock_code": item.get("stock_code"),
+                    "status": "SUBMITTED",
+                }
+            )
+        elif action == "MANAGE_SELF_SELECT":
+            if bool(item.get("noop")):
+                status = "NOOP"
+            elif bool(item.get("verified")):
+                status = "VERIFIED"
+            else:
+                status = "UNKNOWN"
+            self_selects.append(
+                {
+                    "query": str(item.get("query") or ""),
+                    "status": status,
+                }
+            )
+
+    not_called_claims: list[dict[str, Any]] = []
+    consistency = decision.get("consistency_analysis")
+    if isinstance(consistency, dict):
+        for check in ("trade", "self_select"):
+            payload = consistency.get(check)
+            if not isinstance(payload, dict) or not bool(payload.get("gap_detected")):
+                continue
+            for item in payload.get("claimed_changes") or []:
+                if isinstance(item, dict):
+                    not_called_claims.append(
+                        {
+                            "action": str(item.get("action") or ""),
+                            "target": str(item.get("target") or ""),
+                        }
+                    )
+
+    blocked_actions = [
+        {
+            "tool_name": str(item.get("tool_name") or ""),
+            "action_type": str(item.get("action_type") or ""),
+            "reason": str(item.get("reason") or "必需数据工具未成功调用，写操作被拦截"),
+        }
+        for item in blocked_write_drafts
+        if isinstance(item, dict)
+    ]
+
+    unresolved_count = int((execution_summary or {}).get("unresolved_count") or 0)
+    missing_tools = [
+        str(item) for item in (decision.get("missing_required_tools") or [])
+    ]
+    data_validation_passed = bool(decision.get("data_validation_passed", True))
+
+    # 逐笔未落地动作详情（P2，2026-10 复审：不只给数量，还给
+    # 哪只股票、什么动作、为什么没完成）。
+    def target(item):
+        if str(item.get("action") or "").upper() == "CANCEL":
+            return str(item.get("order_id") or item.get("symbol") or "")
+        return str(item.get("symbol") or item.get("order_id") or "")
+
+    executed_keys: set[tuple[str, str, int]] = set()
+    for item in executed_actions:
+        if isinstance(item, dict):
+            executed_keys.add(
+                (
+                    target(item),
+                    str(item.get("action") or "").upper(),
+                    int(item.get("quantity") or 0),
+                )
+            )
+    unresolved_actions: list[dict[str, Any]] = []
+    for item in planned_actions or []:
+        if not isinstance(item, dict):
+            continue
+        action_name = str(item.get("action") or "").upper()
+        if action_name not in {"BUY", "SELL", "CANCEL", "MANAGE_SELF_SELECT"}:
+            continue
+        key = (
+            target(item),
+            action_name,
+            int(item.get("quantity") or 0),
+        )
+        if key in executed_keys:
+            continue
+        unresolved_actions.append(
+            {
+                "symbol": target(item),
+                "action": action_name,
+                "quantity": int(item.get("quantity") or 0),
+                "status": "UNKNOWN",
+                "reason": str(
+                    (execution_summary or {}).get("error_message")
+                    or "计划动作未确认执行"
+                ),
+            }
+        )
+
+    # 总体状态（前端徽章）：按最严重的事实降序取值
+    if blocked_actions or not_called_claims:
+        overall = "NOT_CALLED"
+    elif unresolved_count > 0 or unresolved_actions:
+        overall = "UNKNOWN"
+    elif any(item["status"] == "UNKNOWN" for item in self_selects):
+        overall = "UNKNOWN"
+    elif trades or cancels or self_selects:
+        overall = "SUBMITTED"
+    elif not data_validation_passed:
+        # 无写操作但必需数据缺失：不能显示成正常完成的无操作分析
+        overall = "INCOMPLETE"
+    else:
+        overall = "NO_ACTION"
+    if trades or cancels or self_selects:
+        if (
+            not blocked_actions
+            and not not_called_claims
+            and unresolved_count == 0
+            and not unresolved_actions
+        ):
+            overall = (
+                "VERIFIED"
+                if all(item["status"] in {"VERIFIED", "NOOP"} for item in self_selects)
+                and not trades
+                and not cancels
+                else "SUBMITTED"
+            )
+
+    return {
+        "schema": "backend_execution_report_v1",
+        "overall_status": overall,
+        "verified": overall == "VERIFIED",
+        "trades": trades,
+        "cancels": cancels,
+        "self_selects": self_selects,
+        "not_called_claims": not_called_claims,
+        "blocked_actions": blocked_actions,
+        "unresolved_count": unresolved_count,
+        "unresolved_actions": unresolved_actions,
+        "missing_required_tools": missing_tools,
+        "data_validation_passed": data_validation_passed,
+    }
+
+
+def build_backend_execution_report(
+    *,
+    decision: dict[str, Any],
+    executed_actions: list[dict[str, Any]],
+    blocked_write_drafts: list[dict[str, Any]],
+    execution_summary: dict[str, Any] | None,
+) -> str:
+    """补丁 D：后端权威执行结果报告（追加到最终结论之后）。
+
+    模型负责解释为什么操作，后端负责证明操作究竟有没有发生。
+    状态口径：NOT_CALLED / PLANNED / SUBMITTED / VERIFIED / NOOP /
+    FAILED / UNKNOWN / BLOCKED_MISSING_DATA。
+    """
+    lines: list[str] = [
+        "## 系统执行结果（后端权威记录）",
+        "以下内容由后端根据工具计划、执行记录与回查状态生成，"
+        "操作是否发生以后端记录为准。",
+    ]
+
+    trade_actions = [
+        item
+        for item in executed_actions
+        if str(item.get("action") or "") in {"BUY", "SELL"}
+    ]
+    cancel_actions = [
+        item for item in executed_actions if str(item.get("action") or "") == "CANCEL"
+    ]
+    self_select_actions = [
+        item
+        for item in executed_actions
+        if str(item.get("action") or "") == "MANAGE_SELF_SELECT"
+    ]
+
+    trade_desc = (
+        "、".join(
+            f"{item.get('action')} {item.get('symbol')} {item.get('quantity')}股"
+            for item in trade_actions
+        )
+        or "无"
+    )
+    lines.append(f"- 交易执行（SUBMITTED）：{trade_desc}")
+    cancel_desc = (
+        "、".join(f"撤单 {item.get('order_id')}" for item in cancel_actions) or "无"
+    )
+    lines.append(f"- 撤单请求（SUBMITTED）：{cancel_desc}")
+
+    if self_select_actions:
+        verified = [item for item in self_select_actions if item.get("verified")]
+        noop = [item for item in self_select_actions if item.get("noop")]
+        other = [
+            item
+            for item in self_select_actions
+            if not item.get("verified") and not item.get("noop")
+        ]
+        parts = []
+        if verified:
+            parts.append(
+                "已回查确认（VERIFIED）："
+                + "、".join(str(item.get("query") or "") for item in verified)
+            )
+        if noop:
+            parts.append(
+                "目标状态已满足、未发送写请求（NOOP）："
+                + "、".join(str(item.get("query") or "") for item in noop)
+            )
+        if other:
+            parts.append(
+                "状态未确认（UNKNOWN）："
+                + "、".join(str(item.get("query") or "") for item in other)
+            )
+        lines.append(
+            "- 自选股变更：" + "；".join(parts) if parts else "- 自选股变更：无"
+        )
+    else:
+        lines.append("- 自选股变更：无")
+
+    # 声明了但未获执行确认（NOT_CALLED）
+    consistency = decision.get("consistency_analysis")
+    claimed_not_executed: list[str] = []
+    if isinstance(consistency, dict):
+        for check in ("trade", "self_select"):
+            payload = consistency.get(check)
+            if not isinstance(payload, dict):
+                continue
+            if not bool(payload.get("gap_detected")):
+                continue
+            for item in payload.get("claimed_changes") or []:
+                if isinstance(item, dict):
+                    claimed_not_executed.append(
+                        f"{check}:{item.get('action')} {item.get('target')}"
+                    )
+    if claimed_not_executed:
+        lines.append(
+            "- 声明未获执行确认（NOT_CALLED，最终结论中不得表述为已执行）："
+            + "；".join(claimed_not_executed)
+        )
+
+    if blocked_write_drafts and decision.get("review_block"):
+        lines.append("- 计划已拦截，未发送写请求。" + str(decision["review_block"]))
+    elif blocked_write_drafts:
+        lines.append(
+            "- 已拦截的写操作（BLOCKED_MISSING_DATA，必需数据工具未调用）："
+            + "、".join(
+                str(item.get("tool_name") or "") for item in blocked_write_drafts
+            )
+        )
+
+    unresolved = int((execution_summary or {}).get("unresolved_count") or 0)
+    if unresolved > 0:
+        lines.append(
+            f"- 未落地计划动作（FAILED/UNKNOWN）：{unresolved} 条，"
+            "相关操作不得表述为已执行。"
+        )
+
+    missing_tools = decision.get("missing_required_tools")
+    if missing_tools:
+        lines.append(
+            f"- 数据完整性：必需工具缺失（{', '.join(missing_tools)}），"
+            "本轮分析不完整。"
+        )
+
+    return "\n".join(lines)
