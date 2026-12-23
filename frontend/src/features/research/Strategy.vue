@@ -19,6 +19,23 @@
     <p v-else>该轮没有可用的持仓明细。</p>
   </section>
   <section class="rd-surface">
+    <h2>决策档案</h2>
+    <div v-if="record.snapshot.breadth" class="rd-row">快照情绪　<strong>{{record.snapshot.breadth.phase}} · {{record.snapshot.breadth.score}}</strong>　{{record.snapshot.breadth.leader}}</div>
+    <p v-if="!record.dossiers?.length">本轮没有可归档的动作。</p>
+    <details v-for="doc in record.dossiers" :key="doc.id">
+      <summary>{{doc.id}}　{{doc.action}}　{{doc.symbol}}　{{doc.quantity||''}}　{{label(doc.status)}}</summary>
+      <p>{{doc.reason||'未提供独立理由'}}</p><p>关联依据　{{doc.evidence_ids.map(label).join(' · ')||'缺少可匹配的证据'}}</p>
+      <p>审查依据　{{doc.review_refs.map(label).join(' · ')||'无'}}</p>
+    </details>
+    <h2>持仓观察</h2>
+    <p class="rd-muted">按持仓快照统计，浮盈和浮亏为观察区间极值。下次复核为建议时间。</p>
+    <details v-for="(item,code) in record.tracking" :key="code">
+      <summary>{{code}}　{{item.latest?.stance||'待补充观点'}}　观察 {{item.days}} 天　高点 {{percent(item.peak)}}　低点 {{percent(item.trough)}}</summary>
+      <p>初次假设　{{item.initial?.reason||'待补充'}}</p>
+      <p>最新判断　{{item.latest?.reason||'待补充'}}　失效条件　{{item.latest?.invalidate||'未知'}}</p>
+      <p>建议复核　{{item.next_check}}</p>
+      <table><tbody><tr v-for="x in item.timeline" :key="x.run"><td>#{{x.run}}</td><td>{{x.time}}</td><td>{{x.volume}} 股</td><td>{{x.stance}}</td><td>{{percent(x.ratio)}}</td></tr></tbody></table>
+    </details>
     <h2>逐股跟踪</h2>
     <article v-for="row in rows" :key="row.symbol" class="rd-observation">
       <div class="rd-row"><strong>{{row.symbol}}</strong>

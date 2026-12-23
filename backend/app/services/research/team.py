@@ -25,6 +25,7 @@ from app.services.service_values import SHANGHAI_TZ
 from .analysis import compact, portfolio, read_results, symbols, tool_evidence
 from .budget import Budget, BudgetExceeded, Options, stage
 from .events import digest
+from . import intelligence
 
 log = logging.getLogger(__name__)
 PROMPTS = {
@@ -72,7 +73,16 @@ def _refset(snapshot):
         for k, v in snapshot.items()
         if v
         and k
-        in {"market", "stocks", "holdings", "portfolio", "watch", "memory", "prior"}
+        in {
+            "breadth",
+            "market",
+            "stocks",
+            "holdings",
+            "portfolio",
+            "watch",
+            "memory",
+            "prior",
+        }
     }
     for row in snapshot.get("feeds", []):
         refs.update("E" + str(e["id"]) for e in row["events"])
@@ -154,6 +164,7 @@ class Team:
         self.budget = Budget(self.options, cancel)
         self.snapshot = {}
         self.notes = {}
+        self.previous = {}
         self.data = {
             "snapshot": self.snapshot,
             "notes": self.notes,
@@ -226,7 +237,7 @@ class Team:
         market = self.read(
             client,
             "mx_query_market",
-            "上证指数、深证成指、创业板指今日涨跌幅、两市成交额、上涨下跌家数、涨跌停家数和行业涨幅排行",
+            "上证指数、深证成指、创业板指今日涨跌幅、两市成交额、上涨下跌家数、涨跌停家数和行业涨幅排行，炸板家数、连板高度、昨日涨停家数、晋级家数、高位股家数、高位大跌家数、主线板块与主线净流入亿元",
         )
         accounts = {
             k: self.read(client, k)
@@ -252,6 +263,7 @@ class Team:
                 self.snapshot["stocks"] = compact(quotes, 5000)
             self.retrieve(codes)
         self.snapshot["as_of"] = datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds")
+        self.previous = intelligence.context(self.snapshot, self.run_id, market)
         roles = ["market", "stocks", "holdings"]
 
         def study(key):
@@ -384,6 +396,14 @@ class Team:
 
     def save(self):
         self.data["usage"] = self.budget.report()
+        if self.snapshot.get("as_of"):
+            if not self.options.collaborate:
+                self.previous = intelligence.context(self.snapshot, self.run_id)
+            self.data["tracking"] = intelligence.track_positions(
+                self.snapshot, self.notes, self.previous, self.run_id
+            )
+        if self.data.get("plans"):
+            self.data["dossiers"] = intelligence.dossiers(self.data)
         with session_scope() as db:
             db.merge(
                 ResearchRecord(

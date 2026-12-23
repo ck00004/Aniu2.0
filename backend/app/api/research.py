@@ -24,6 +24,9 @@ from app.db.models import (
 )
 from app.services.research.budget import Budget, Options, live_reports, scope
 from app.services.research.events import evidence
+from app.services.research.intelligence import Breadth, series, validation
+from app.db.models import MarketObservation
+from sqlalchemy.exc import IntegrityError
 from app.services.research.team import opinion, options_for
 from app.services.service_values import SHANGHAI_TZ, _assume_utc
 
@@ -200,6 +203,7 @@ def shadow(run_id: int, payload: ShadowRequest, db: Session = Depends(get_db)):
             "feeds",
             "watch",
             "market",
+            "breadth",
             "stocks",
             "memory",
             "prior",
@@ -250,3 +254,27 @@ def shadow(run_id: int, payload: ShadowRequest, db: Session = Depends(get_db)):
     db.add(row)
     db.commit()
     return {"id": row.id, "result": result}
+
+
+@router.get("/breadth")
+def breadth(db: Session = Depends(get_db)):
+    rows = series(db, datetime.now(SHANGHAI_TZ))
+    return dict(rows=rows[-60:][::-1], validation=validation(rows))
+
+
+@router.post("/breadth")
+def import_breadth(items: list[Breadth], db: Session = Depends(get_db)):
+    if not 1 <= len(items) <= 1500:
+        raise HTTPException(422, "一次导入 1 至 1500 条观测")
+    for x in items:
+        db.add(
+            MarketObservation(
+                observed=int(x.as_of.timestamp()), fields=x.model_dump(mode="json")
+            )
+        )
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "同一秒已有观测，整批未写入")
+    return breadth(db)

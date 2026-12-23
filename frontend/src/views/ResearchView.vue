@@ -26,6 +26,7 @@
       </div>
     </div>
     <EventFeed v-if="tab==='events'" ref="feed"/>
+    <MarketStudy v-else-if="tab==='market'" />
     <Settings v-else-if="tab==='settings' && desk" :options="desk.options" @saved="desk.options=$event"/>
     <div v-else-if="!d && busy" class="rd-empty">正在读取研究记录…</div>
     <section v-else-if="!d" class="rd-surface rd-empty">
@@ -128,8 +129,10 @@ import Settings from '@/features/research/Settings.vue'
 import Strategy from '@/features/research/Strategy.vue'
 import Metrics from '@/features/research/Metrics.vue'
 import ReplayLab from '@/features/research/ReplayLab.vue'
+import MarketStudy from '@/features/research/MarketStudy.vue'
 const tabs=[
   {key:'agents',label:'Agent 协作',icon:Workflow},{key:'events',label:'情报中心',icon:Newspaper},
+  {key:'market',label:'情绪周期',icon:ChartColumn},
   {key:'study',label:'策略研究',icon:ChartColumn},{key:'audit',label:'交易复盘',icon:History},
   {key:'settings',label:'运行配置',icon:Settings2},
 ]
@@ -138,7 +141,7 @@ const feed=ref<InstanceType<typeof EventFeed>>()
 const selected=computed(()=>desk.value?.runs.find(r=>r.run_id===id.value))
 const performance=computed(()=>d.value?.snapshot.portfolio?.stats)
 const warning=computed(()=>d.value?.usage.stop || d.value?.blocked || d.value?.execution?.blocked_actions?.[0]?.reason)
-const showRecord=computed(()=>!['events','settings'].includes(tab.value))
+const showRecord=computed(()=>!['events','settings','market'].includes(tab.value))
 let epoch=0, timer:number|undefined
 async function select(runId:number) {
   const seq=++epoch

@@ -38,13 +38,21 @@ export interface EventPage { items: EventRow[], before: number | null, day: stri
 export interface Idea { symbol: string, stance: string, reason: string, invalidate: string }
 export interface Opinion { summary: string, risks: string[], evidence: string[], ideas?: Idea[], error?: string }
 export interface Plan { symbol?: string, action: string, quantity?: number, price?: number, reason?: string, query?: string, order_id?: string }
+export interface Regime {
+  as_of:string, phase:string, score:number, coverage:number, breadth:number, promotion:number|null,
+  broken_rate:number|null, negative:number|null, height:number, leader:string, streak:number,
+  style:string|null, inflow:number|null, turnover:number|null
+}
+export interface RegimeHistory {rows:Regime[],validation:{phase:string,count:number,mean:number,positive:number}[]}
 export interface RecordDetail {
+  dossiers?: {id:string,action:string,symbol:string,quantity:number,reason:string,evidence_ids:string[],review_refs:string[],status:string}[]
+  tracking?: Record<string,{since:string,days:number,initial?:Idea,latest?:Idea,peak:number|null,trough:number|null,next_check:string,timeline:{run:number,time:string,stance:string,ratio:number|null,volume:number}[]}>
   run_id: number, options: Options, model: string, profile: string, answer?: string, plan_id?: string,
   usage: Usage, blocked?: string, plans?: Plan[], revisions?: { revision: number, stage: string, status: string, actions: Plan[] }[],
   execution?: { overall_status: string, trades?: unknown[], cancels?: unknown[], self_selects?: unknown[], missing_required_tools: string[], blocked_actions: {reason:string}[] },
   notes: Record<string, Opinion>, review?: Opinion & { verdict: string },
   snapshot: {
-    as_of?: string, watch?: string[], market?: string, stocks?: string, prior?: (Idea & {run_id: number})[],
+    breadth?:Regime, as_of?: string, watch?: string[], market?: string, stocks?: string, prior?: (Idea & {run_id: number})[],
     feeds?: { source: string, events: News[], used: boolean, new: number, revised: number, cached: number,
       total: number, incomplete: boolean, status: string, summary: string }[],
     portfolio?: {
