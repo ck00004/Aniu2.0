@@ -1,5 +1,15 @@
 <template>
   <section class="rd-surface">
+    <div class="rd-row"><h2>委托历史核验</h2><button class="control rd-right" :disabled="checking" @click="audit">{{checking?'正在核验…':'只读核验妙想'}}</button></div>
+    <p>对比全部委托与已成交筛选，共两次只读请求。只检查本次可见记录，不更新交易意图。</p>
+    <div v-if="check?.ok" class="rd-refs">
+      <span>{{check.historical?'可见历史委托':'未见历史委托'}}</span>
+      <span>{{check.multiple_days?'跨日可见':'不足两个日期'}}</span>
+      <span>{{check.matched_fills?'已成交记录一致':'没有可核对的已成交记录'}}</span>
+    </div>
+    <p v-if="checkError" role="alert">{{checkError}}</p>
+  </section>
+  <section class="rd-surface">
     <form class="rd-row" @submit.prevent="load">
       <h2>成交配对与净收益估算</h2>
       <label class="rd-right">单边费用 bp <input type="number" v-model.number="fee" min="0" max="500" step="0.1" required /></label>
@@ -32,7 +42,15 @@
 import {computed,onMounted,ref} from 'vue'
 import {api} from '@/services/api'
 import {money,tone,percent} from '@/components/overview/portfolio'
-import type {Journal} from './types'
+import type {Journal,OrderAudit} from './types'
+const checking=ref(false),check=ref<OrderAudit>(),checkError=ref('')
+async function audit(){
+  checking.value=true;check.value=undefined;checkError.value=''
+  try{
+    check.value=await api.orderAudit()
+    if(!check.value.ok)checkError.value=check.value.reason==='disagreement'?'两次查询的成交记录不一致，可能有新增成交，请稍后重试':'时间、分页或委托字段不完整，无法确认历史记录'
+  }catch(e){checkError.value=String(e)}finally{checking.value=false}
+}
 const dims={strategy:'任务',profile:'策略版本',model:'模型',prompt:'提示词',industry:'行业',time:'时段',source:'资讯',roles:'研究角色',regime:'市场'}
 const dimension=ref('strategy'),data=ref<Journal>(),fee=ref(0),slip=ref(0),applied=ref(0),busy=ref(false),error=ref('')
 const rows=computed(()=>data.value?.groups.filter(r=>r.dimension===dimension.value)??[])

@@ -2,9 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"github.com/bensema/gotdx/proto"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -13,6 +15,8 @@ type sample struct {
 	pages   int
 	invalid bool
 }
+
+func (f *sample) Connect() (*proto.Hello1Reply, error) { return nil, nil }
 
 func (f *sample) GetServerHeartbeat() (*proto.HeartBeatReply, error) {
 	return &proto.HeartBeatReply{Date: 20260105}, nil
@@ -90,4 +94,24 @@ func TestDatesAndShareUnits(t *testing.T) {
 	}
 	f.invalid = true
 	get(t, g, url, 502)
+}
+
+type disconnected struct{ *sample }
+
+func (f disconnected) Connect() (*proto.Hello1Reply, error) {
+	return nil, errors.New("no connection to any candidate")
+}
+
+func TestHeartbeatDistinguishesLocalAndUpstream(t *testing.T) {
+	g := &gateway{&sample{}, "", make(chan struct{}, 1)}
+	if get(t, g, "/v1/heartbeat", 200)["server_day"] != float64(20260105) {
+		t.Fatal("missing upstream date")
+	}
+	g.client = disconnected{&sample{}}
+	get(t, g, "/health", 200)
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, httptest.NewRequest("GET", "/v1/heartbeat", nil))
+	if w.Code != 502 || strings.TrimSpace(w.Body.String()) != "upstream_connect_failed" {
+		t.Fatalf("status %d %s", w.Code, w.Body)
+	}
 }

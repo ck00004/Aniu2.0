@@ -165,6 +165,8 @@ def context(snapshot, run_id, market=None):
             .limit(1)
         )
         prior = (previous.payload.get("tracking") or {}) if previous else {}
+    if snapshot.get("breadth"):
+        return prior
     live = market_fields(market, now)
     if live:
         completed = [

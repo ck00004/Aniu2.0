@@ -12,12 +12,15 @@
   </section>
   <form class="rd-surface" @submit.prevent="run">
     <div class="rd-row"><h2>组合回测</h2>
-      <button type="button" class="control rd-right" :disabled="busy" @click="history">查询妙想分钟行情</button>
+      <button type="button" class="control rd-right" :disabled="busy" @click="history('gotdx')">读取 gotdx 分钟线</button>
+      <button type="button" class="control" :disabled="busy" @click="history('mx')">查询妙想分钟行情</button>
       <label class="control">选择 CSV<input hidden type="file" accept=".csv" @change="read"/></label>
-      <button class="button primary" :disabled="busy||!csvText">{{busy?'处理中…':'开始回测'}}</button>
+      <button class="button primary" :disabled="busy||!csvText||(gaps.length>0&&!acceptGaps)">{{busy?'处理中…':'开始回测'}}</button>
     </div>
-    <p>查询会向妙想发送本轮最多 12 个代码及日期区间，使用一次行情请求。开始回测时将行情提交至当前 Aniu 后端，只保存参数、文件摘要和结果。</p>
+    <p>查询只向所选数据源发送本轮最多 12 个代码及日期区间。gotdx 使用未复权 1 分钟线，妙想查询可能仅返回日线。开始回测时将行情提交至当前 Aniu 后端，只保存参数、文件摘要和结果。</p>
     <p v-if="source" class="rd-tag">{{source}} · {{csvText.trim().split('\n').length-1}} 行</p>
+    <details v-if="gaps.length" class="rd-warn"><summary>{{gaps.length}} 个标的交易日不足 240 条，可能停牌、尚未收盘或存在缺口</summary><p>{{gaps.join('　')}}</p></details>
+    <label v-if="gaps.length" class="rd-check"><input type="checkbox" v-model="acceptGaps">已核对缺口，按可见行情估算</label>
     <div class="rd-inputs"><label v-for="x in inputs" :key="x.key">{{x.name}}
       <input type="number" v-model.number="cfg[x.key]" required :min="x.min" :max="x.max" :step="x.step" /></label></div>
     <details><summary>撮合规则、行情格式及补充日历</summary>
@@ -99,13 +102,20 @@ async function perform(fn:()=>Promise<void>){
   if(busy.value)return
   try{busy.value=true;error.value='';await fn()}catch(e){error.value=String(e)}finally{busy.value=false}
 }
+const gaps=ref<string[]>([]),acceptGaps=ref(false)
+function resetInput(){csvText.value='';source.value='';gaps.value=[];acceptGaps.value=false}
 function read(e:Event){
   const input=e.target as HTMLInputElement,f=input.files?.[0];input.value=''
   if(!f)return
-  void perform(async()=>{if(f.size>5000000)throw Error('行情文件不能超过 5 MB');csvText.value=await f.text();source.value=f.name})
+  void perform(async()=>{resetInput();if(f.size>5000000)throw Error('行情文件不能超过 5 MB');csvText.value=await f.text();source.value=f.name})
 }
-function history(){return perform(async()=>{csvText.value=(await api.historical(id)).csv_text;source.value='妙想分钟行情'})}
+function history(provider:'gotdx'|'mx'){return perform(async()=>{
+  resetInput()
+  const result=await api.historical(id,provider)
+  csvText.value=result.csv_text;gaps.value=result.gaps??[];source.value=provider==='gotdx'?'gotdx · 未复权分钟线':'妙想分钟行情'
+})}
 function run(){return perform(async()=>{
+  if(!csvText.value || (gaps.value.length&&!acceptGaps.value))return
   const res=await api.simulate(id,{...cfg.value,csv_text:csvText.value,shadow_ids:selected.value,sessions:extraDays.value.split(/[,，\s]+/).filter(Boolean)})
   records.value=[res,...records.value].slice(0,5);selectedId.value=res.id
 })}

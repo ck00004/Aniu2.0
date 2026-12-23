@@ -204,6 +204,11 @@ class MXClient:
             "/api/claw/mockTrading/orders", {"fltOrderDrt": 0, "fltOrderStatus": 0}
         )
 
+    def get_filled_orders(self) -> dict[str, Any]:
+        return self._post(
+            "/api/claw/mockTrading/orders", {"fltOrderDrt": 0, "fltOrderStatus": 4}
+        )
+
     def get_self_selects(self) -> dict[str, Any]:
         return self._post("/api/claw/self-select/get", {})
 

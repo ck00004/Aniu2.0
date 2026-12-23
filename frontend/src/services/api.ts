@@ -6,7 +6,7 @@ import {
   TOKEN_STORAGE_KEY,
 } from '../constants.ts'
 
-import type { Simulation, EventTrail, Journal, RegimeHistory, Desk, EventPage, Options, RecordDetail, Usage } from '../features/research/types.ts'
+import type { MarketReport, ObservationPreview, OrderAudit, Simulation, EventTrail, Journal, RegimeHistory, Desk, EventPage, Options, RecordDetail, Usage } from '../features/research/types.ts'
 
 const API_PREFIX = '/api/aniu'
 const DEFAULT_TIMEOUT_MS = 20000
@@ -221,7 +221,10 @@ export const api = {
     return request<Simulation>(API_PREFIX+'/research/runs/'+id+'/replay',{method:'POST',body:JSON.stringify(data),timeoutMs:90000})
   },
   simulations(id:number){return request<Simulation[]>(API_PREFIX+'/research/runs/'+id+'/replays')},
-  historical(id:number){return request<{csv_text:string}>(API_PREFIX+'/research/runs/'+id+'/historical',{method:'POST',timeoutMs:45000})},
+  historical(id:number,source:'gotdx'|'mx'){return request<{csv_text:string,gaps?:string[]}>(API_PREFIX+'/research/runs/'+id+'/historical?source='+source,{method:'POST',timeoutMs:100000})},
+  marketLookup(symbols:string[]){return request<MarketReport>(API_PREFIX+'/research/market/overview',{method:'POST',body:JSON.stringify({symbols}),timeoutMs:60000})},
+  breadthPreview(){return request<ObservationPreview>(API_PREFIX+'/research/breadth/preview',{method:'POST',timeoutMs:135000})},
+  orderAudit(){return request<OrderAudit>(API_PREFIX+'/research/order-audit',{method:'POST',timeoutMs:70000})},
   journal(fee:number,slippage:number){
     return request<Journal>(API_PREFIX+'/research/attribution?fee='+fee+'&slippage='+slippage)
   },

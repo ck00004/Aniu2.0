@@ -151,7 +151,7 @@ class _SelfSelectState(tuple):
         return obj
 
 
-def _extract_self_select_rows(payload: Any) -> list[dict[str, Any]] | None:
+def _extract_self_select_rows(payload: Any, *, strict_total: bool = True) -> list[dict[str, Any]] | None:
     """解析自选股列表载荷 → 行列表；结构不可识别返回 None。
 
     嵌套结构如下。
@@ -165,24 +165,28 @@ def _extract_self_select_rows(payload: Any) -> list[dict[str, Any]] | None:
     if not isinstance(data, dict):
         return None
 
-    # 先读取 data.allResults.result.dataList。
-    all_results = data.get("allResults")
-    if isinstance(all_results, dict):
-        result = all_results.get("result")
-        if isinstance(result, dict):
-            data_list = result.get("dataList")
-            if isinstance(data_list, list):
-                return [row for row in data_list if isinstance(row, dict)]
-        # allResults 存在但 result/dataList 形态不对 → 不可判定
+    containers = [data]
+    if "allResults" in data:
+        all_results = data["allResults"]
+        result = all_results.get("result") if isinstance(all_results, dict) else None
+        if not isinstance(result, dict):
+            return None
+        containers.append(result)
+        rows = result.get("dataList")
+    else:
+        rows = next((data[k] for k in ("rows", "list", "dataList", "data") if k in data), None)
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         return None
-
-    # 兼容结构：直接列表键
-    for key in ("rows", "list", "dataList", "data"):
-        value = data.get(key)
-        if isinstance(value, list):
-            return [row for row in value if isinstance(row, dict)]
-    # data 是 dict 但无任何已知列表键：不可判定（不是空列表）
-    return None
+    for container in containers:
+        for field in ("securityCount", "total", "totalRecordCount", "totalNum"):
+            if field not in container:
+                continue
+            count = _row_int_optional(container, field)
+            if count is None or not 0 <= count <= len(rows):
+                return None
+            if strict_total and count != len(rows):
+                return None
+    return rows
 
 
 def _require_parseable_order_rows(payload: Any, *, what: str) -> list[dict[str, Any]]:
@@ -847,7 +851,7 @@ class MXExecutionService:
         """
         del app_settings, arguments
         result = client.get_self_selects()
-        state = self._parse_state(result)
+        state = self._parse_state(result, strict_total=True)
         if state is None:
             # 结构不可识别：保持原样返回，让模型/人工自行核对
             return {
@@ -918,7 +922,7 @@ class MXExecutionService:
         # → 禁止发送写请求——否则"列表读不到"会被当成"列表为空"：
         # 删除场景返回 NOOP_VERIFIED（实际没删也声称满足目标状态）、
         # 添加场景对已在自选的股票重复发送 ADD。
-        current = self._read_self_select_state(client)
+        current = self._read_self_select_state(client, positive_target=(code, name))
         if current is None:
             raise RuntimeError(
                 "无法读取当前自选股列表（接口失败或数据结构异常），"
@@ -1011,7 +1015,9 @@ class MXExecutionService:
             raise
         self_select_intent_service.mark_submitted(ss_intent.id)
 
-        verified = self._read_self_select_state(client)
+        verified = self._read_self_select_state(
+            client, positive_target=(code, name) if operation == "ADD" else None
+        )
         # 第十二轮复审 P1-1：回查结果持久化到意图——
         # verified（目标状态确认）/ unknown（跨轮阻塞，防重复写）。
         if verified is None:
@@ -1101,10 +1107,10 @@ class MXExecutionService:
         return ("ADD" if has_add else "REMOVE", code, name)
 
     def _parse_state(
-        self, payload: Any
+        self, payload: Any, *, strict_total: bool = True
     ) -> tuple[set[str], list[str], list[dict[str, str]]] | None:
         """解析自选载荷 → (代码集合, 名称列表, 明细行)；不可判定返回 None。"""
-        rows = _extract_self_select_rows(payload)
+        rows = _extract_self_select_rows(payload, strict_total=strict_total)
         if rows is None:
             return None
         codes: set[str] = set()
@@ -1167,7 +1173,7 @@ class MXExecutionService:
         return None
 
     def _read_self_select_state(
-        self, client: MXClient
+        self, client: MXClient, *, positive_target: tuple[str, str] | None = None
     ) -> tuple[set[str], list[str]] | None:
         """读取当前自选股列表 → (代码集合, 名称列表)；不可判定返回 None。
 
@@ -1186,10 +1192,16 @@ class MXExecutionService:
         except Exception:  # noqa: BLE001
             return None
         state = self._parse_state(payload)
-        if state is None:
-            return None
-        codes, names, items = state
-        return _SelfSelectState(codes, names, items)
+        if state is not None:
+            return _SelfSelectState(*state)
+        # 新增后计数可能滞后。仅接受目标确实存在的证据，不能据此认定目标缺席。
+        if positive_target is not None:
+            rows = self._parse_state(payload, strict_total=False)
+            if rows is not None:
+                snapshot = _SelfSelectState(*rows)
+                if self._find_in_state(*positive_target, snapshot):
+                    return snapshot
+        return None
 
     def _handle_moni_trade(
         self,

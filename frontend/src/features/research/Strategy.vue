@@ -5,6 +5,8 @@
     <div>总仓位<b>{{percent(p?.ratio??null)}}</b></div>
     <div>前三大持仓合计<b>{{percent(p?.top3??null)}}</b></div>
   </div>
+  <MarketBoard v-if="record.snapshot.overview" :saved="record.snapshot.overview"/>
+  <p v-for="msg in record.snapshot.breadth_issues" :key="msg" class="rd-warn">{{msg}}</p>
   <section class="rd-surface">
     <h2>持仓快照</h2>
     <table v-if="p?.positions?.length">
@@ -72,6 +74,7 @@
 </template>
 <script setup lang="ts">
 import {computed} from 'vue'
+import MarketBoard from './MarketBoard.vue'
 import {money,tone,percent} from '@/components/overview/portfolio'
 import type { RecordDetail } from './types'
 import { label } from './display'

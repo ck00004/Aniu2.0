@@ -10,6 +10,7 @@ FROZEN = {
     "as_of",
     "feeds",
     "watch",
+    "overview",
     "market",
     "breadth",
     "origins",

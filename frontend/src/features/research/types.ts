@@ -44,6 +44,18 @@ export interface EventPage { items: EventRow[], before: number | null, day: stri
 export interface Idea { symbol: string, stance: string, reason: string, invalidate: string }
 export interface Opinion { summary: string, risks: string[], evidence: string[], ideas?: Idea[], error?: string }
 export interface Plan { symbol?: string, action: string, quantity?: number, price?: number, reason?: string, query?: string, order_id?: string }
+export interface MarketQuote {
+  symbol:string,clock:string,price:number|null,prev_close:number,open?:number,high?:number,low?:number,
+  auction?:{before_0920?:number|null,after_0920_change?:number|null,state:string,time?:string,price?:number,matched?:number,unmatched?:number,side?:string,points?:number}
+}
+export interface MarketReport {
+  source:string,as_of?:string,complete:boolean,total:number|null,quotes:MarketQuote[],auction_only?:Pick<MarketQuote,'symbol'|'auction'>[],missing:string[],issues:string[],auction_missing:string[],auction_requested?:boolean,
+  indices?:Record<string,{price:number,prev_close:number,clock:string}>
+}
+export interface ObservationPreview {
+  ready:boolean,values:Record<string,number>,missing:string[],issues:string[],as_of:string
+}
+export interface OrderAudit {ok:boolean,historical?:boolean,multiple_days?:boolean,matched_fills?:boolean,reason?:string}
 export interface Regime {
   as_of:string, phase:string, score:number, coverage:number, breadth:number, promotion:number|null,
   broken_rate:number|null, negative:number|null, height:number, leader:string, streak:number,
@@ -58,7 +70,7 @@ export interface RecordDetail {
   execution?: { overall_status: string, trades?: unknown[], cancels?: unknown[], self_selects?: unknown[], missing_required_tools: string[], blocked_actions: {reason:string}[] },
   notes: Record<string, Opinion>, review?: Opinion & { verdict: string },
   snapshot: {
-    breadth?:Regime, as_of?: string, watch?: string[], market?: string, stocks?: string, prior?: (Idea & {run_id: number})[],
+    overview?:MarketReport,breadth_issues?:string[],breadth?:Regime, as_of?: string, watch?: string[], market?: string, stocks?: string, prior?: (Idea & {run_id: number})[],
     feeds?: { source: string, events: News[], used: boolean, new: number, revised: number, cached: number,
       total: number, incomplete: boolean, status: string, summary: string }[],
     portfolio?: {

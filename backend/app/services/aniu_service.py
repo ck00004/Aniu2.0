@@ -1804,6 +1804,9 @@ class AniuService:
                 finalized_answer = (
                     f"{finalized_answer}\n\n{backend_execution_report}".strip()
                 )
+                if team.snapshot.get("overview") is not None:
+                    from app.services.research.market_feed import summary as market_summary
+                    finalized_answer += "\n\n" + market_summary(team.snapshot["overview"])
                 decorated_final_answer = self._decorate_final_answer_with_sources(
                     finalized_answer,
                     prefetched_context_meta,

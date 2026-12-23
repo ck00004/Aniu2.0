@@ -27,7 +27,13 @@ from app.db.models import (
 )
 from app.services.research.budget import Budget, Options, live_reports, scope
 from app.services.research.events import evidence
-from app.services.research import journal, lifecycle, variants
+from app.services.research import (
+    journal,
+    lifecycle,
+    variants,
+    market_feed,
+    breadth_feed,
+)
 from app.services.research.intelligence import Breadth, series, validation
 from app.db.models import MarketObservation
 from sqlalchemy.exc import IntegrityError
@@ -388,18 +394,82 @@ def replays(run_id: int, db: Session = Depends(get_db)):
     ]
 
 
+@router.post("/order-audit")
+def order_audit(db: Session = Depends(get_db)):
+    from skills.mx_core.client import MXClient
+    from skills.mx_core.history_audit import audit_history
+
+    key = db.scalar(select(AppSettings.mx_api_key).limit(1))
+    if not key:
+        raise HTTPException(409, "请先配置妙想接口")
+    db.rollback()
+    try:
+        with MXClient(api_key=key) as client:
+            return audit_history(client.get_orders(), client.get_filled_orders())
+    except Exception as exc:
+        raise HTTPException(502, "妙想只读委托核验失败，未改变委托状态") from exc
+
+
+@router.post("/breadth/preview")
+def preview_breadth(db: Session = Depends(get_db)):
+    from skills.mx_core.client import MXClient
+
+    key = db.scalar(select(AppSettings.mx_api_key).limit(1))
+    if not key:
+        raise HTTPException(409, "请先配置妙想接口")
+    db.rollback()
+    with MXClient(api_key=key) as client:
+        return breadth_feed.collect(client, datetime.now(SHANGHAI_TZ))
+
+
+class Lookup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbols: list[str] = Field(min_length=1, max_length=40)
+    auction: bool = True
+
+
+@router.post("/market/overview")
+def lookup(payload: Lookup):
+    if any(not market_feed.VALID.fullmatch(c) for c in payload.symbols):
+        raise HTTPException(422, "请使用支持的六位 A 股代码")
+    try:
+        with market_feed.gateway() as client:
+            return market_feed.overview(
+                client,
+                payload.symbols,
+                datetime.now(SHANGHAI_TZ),
+                auction=payload.auction,
+                indices=True,
+            )
+    except market_feed.FeedError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 @router.post("/runs/{run_id}/historical")
-def historical_bars(run_id: int, db: Session = Depends(get_db)):
+def historical_bars(
+    run_id: int, db: Session = Depends(get_db), source: Literal["gotdx", "mx"] = "mx"
+):
     from skills.mx_core.client import MXClient
     from app.services.research.history import history
 
     record = db.get(ResearchRecord, run_id)
     if not record:
         raise HTTPException(404, "缺少研究快照")
+    frozen = SimpleNamespace(payload=record.payload)
+    if source == "gotdx":
+        db.rollback()
+        try:
+            with market_feed.gateway() as client:
+                return market_feed.history(client, frozen)
+        except market_feed.FeedError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            raise HTTPException(
+                422, "没有可核验的 gotdx 分钟线，请检查标的、日期和数据覆盖"
+            ) from exc
     key = db.scalar(select(AppSettings.mx_api_key).limit(1))
     if not key:
         raise HTTPException(409, "请先配置妙想接口")
-    frozen = SimpleNamespace(payload=record.payload)
     db.rollback()
     try:
         with MXClient(api_key=key) as client:

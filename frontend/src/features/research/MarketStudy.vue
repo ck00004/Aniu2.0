@@ -1,9 +1,17 @@
 <template>
   <section class="rd-surface">
     <div class="rd-row"><h2>市场情绪周期</h2><span class="rd-muted">按上海日期保留每日最后一次观察</span>
-      <label class="control rd-right">导入 JSON<input hidden type="file" accept=".json" @change="upload"></label>
+      <button class="control rd-right" :disabled="fetching" @click="collect">{{fetching?'正在查询…':'读取妙想情绪指标'}}</button>
+      <label class="control">导入 JSON<input hidden type="file" accept=".json" @change="upload"></label>
     </div>
     <p v-if="error" role="alert">{{error}}</p>
+    <p class="rd-muted">在线采集使用一次全 A 查询和三次选股。高位池取上个交易日至少两连板的股票，跌幅达到 5% 记为负反馈。</p>
+    <article v-if="preview" class="rd-observation">
+      <div class="rd-row"><b>{{preview.as_of.replace('T',' ').slice(0,19)}} · {{preview.ready?'采集完整':'暂不入库'}}</b>
+        <button class="control rd-right" :disabled="fetching||!preview.ready" @click="save">保存本次观测</button></div>
+      <div class="rd-refs"><span v-for="(name,key) in fields" :key="key">{{name}}　{{preview.values[key]??'缺失'}}</span></div>
+      <p class="rd-warn" v-for="issue in preview.issues" :key="issue">{{issue}}</p>
+    </article>
     <template v-if="latest">
       <div class="rd-stats">
         <div>情绪得分<b>{{latest.score}} · {{latest.phase}}</b>有效权重 {{latest.coverage}}%</div>
@@ -31,7 +39,21 @@
 import {ref,computed,onMounted} from 'vue'
 import {api} from '@/services/api'
 import {percent} from '@/components/overview/portfolio'
-import type {RegimeHistory} from './types'
+import type {RegimeHistory,ObservationPreview} from './types'
+const fields={up:'上涨',down:'下跌',limit_up:'涨停',limit_down:'跌停',broken:'炸板',height:'连板高度',eligible:'昨日涨停',promoted:'晋级',high_count:'高位股',high_loss:'高位大跌'}
+const preview=ref<ObservationPreview>(),fetching=ref(false)
+async function collect(){
+  fetching.value=true;preview.value=undefined;error.value=''
+  try{preview.value=await api.breadthPreview()}catch(e){error.value=String(e)}finally{fetching.value=false}
+}
+async function save(){
+  if(!preview.value?.ready)return
+  fetching.value=true
+  try{
+    await load([{...preview.value.values,as_of:preview.value.as_of}])
+    if(!error.value)preview.value=undefined
+  }finally{fetching.value=false}
+}
 const history=ref<RegimeHistory>({rows:[],validation:[]}), error=ref('')
 const latest=computed(()=>history.value.rows[0])
 const example=JSON.stringify([{as_of:'2025-01-02T15:00:00+08:00',up:2500,down:2200,limit_up:48,limit_down:9,broken:12,height:5,eligible:50,promoted:15,high_loss:2,high_count:12,leader:'示例行业',turnover:12000,inflow:1.2,small_return:.01,large_return:.005,index_close:3200}],null,2)

@@ -26,6 +26,7 @@ import (
 )
 
 type feed interface {
+	Connect() (*proto.Hello1Reply, error)
 	GetServerHeartbeat() (*proto.HeartBeatReply, error)
 	StockIndexInfo(uint8, string) (*proto.GetIndexInfoReply, error)
 	StockQuotesDetail([]uint8, []string) ([]proto.SecurityQuote, error)
@@ -66,6 +67,16 @@ func (g *gateway) acquire(ctx context.Context) bool {
 	}
 }
 func (g *gateway) release() { <-g.slots }
+
+// Unlike quote helpers, GetServerHeartbeat requires an established connection.
+// Connect reuses the current pool, including on subsequent diagnostic requests.
+func (g *gateway) heartbeat() (*proto.HeartBeatReply, error) {
+	if _, err := g.client.Connect(); err != nil {
+		return nil, err
+	}
+	return g.client.GetServerHeartbeat()
+}
+
 func (g *gateway) auction(ctx context.Context, m uint8, code string) ([]proto.AuctionData, string) {
 	if !g.acquire(ctx) {
 		return nil, "timeout"
@@ -113,7 +124,20 @@ func (g *gateway) overview(ctx context.Context, codes []string, auction bool) (o
 	quotes, err := g.client.StockQuotesDetail(markets, codes)
 	g.release()
 	if err != nil {
-		return nil, err
+		if !auction {
+			return nil, err
+		}
+		// A pre-open indicative print may be available without a regular quote.
+		if g.acquire(ctx) {
+			h, heartbeatErr := g.heartbeat()
+			g.release()
+			if heartbeatErr != nil || h == nil {
+				return nil, err
+			}
+		} else {
+			return nil, err
+		}
+		quotes = nil
 	}
 	found := map[string]obj{}
 	for _, q := range quotes {
@@ -160,7 +184,7 @@ func (g *gateway) overview(ctx context.Context, codes []string, auction bool) (o
 	workers.Wait()
 	result := obj{"items": items}
 	if g.acquire(ctx) {
-		if h, err := g.client.GetServerHeartbeat(); err == nil && h != nil {
+		if h, err := g.heartbeat(); err == nil && h != nil {
 			result["server_day"] = h.Date
 		}
 		g.release()
@@ -231,6 +255,21 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/health":
 		result = obj{"service": "aniu-marketd", "version": 1}
+	case "/v1/heartbeat":
+		if !g.acquire(ctx) {
+			http.Error(w, "busy", 503)
+			return
+		}
+		var h *proto.HeartBeatReply
+		h, err = g.heartbeat()
+		g.release()
+		if err == nil {
+			if h == nil || h.Date == 0 {
+				err = errors.New("invalid heartbeat")
+			} else {
+				result = obj{"server_day": h.Date}
+			}
+		}
 	case "/v1/indices":
 		if !g.acquire(ctx) {
 			http.Error(w, "busy", 503)
@@ -249,7 +288,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			indices[i.code] = obj{"price": q.Close, "prev_close": q.PreClose, "clock": q.ServerTime, "up": q.UpCount, "down": q.DownCount}
 		}
 		result = obj{"indices": indices}
-		if h, err := g.client.GetServerHeartbeat(); err == nil && h != nil {
+		if h, err := g.heartbeat(); err == nil && h != nil {
 			result["server_day"] = h.Date
 		}
 	case "/v1/overview":
@@ -263,10 +302,17 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("%s: %v", r.URL.Path, err)
 		reason := "upstream_unavailable"
+		if errors.Is(err, gotdx.ErrNoReachableHosts) || strings.Contains(err.Error(), "no connection to any candidate") {
+			reason = "upstream_connect_failed"
+		} else if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
+			reason = "upstream_timeout"
+		}
 		switch err.Error() {
 		case "no bars":
 			reason = "no_bars"
-		case "identity mismatch", "invalid bar", "volume unit conflict", "range", "batch size", "invalid symbol":
+		case "unavailable or truncated":
+			reason = "truncated"
+		case "identity mismatch", "invalid heartbeat", "invalid bar", "volume unit conflict", "range", "batch size", "invalid symbol":
 			reason = "invalid_data"
 		}
 		http.Error(w, reason, 502)
