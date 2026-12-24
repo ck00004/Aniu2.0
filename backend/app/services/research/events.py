@@ -181,7 +181,11 @@ class Feed:
                 stmt.order_by(NewsEvent.published.desc(), NewsEvent.id.desc())
             ).all()
             self.ids = [row.id for row in rows]
-            total = db.scalar(select(func.count()).select_from(NewsEvent).where(*match))
+            # Every addition, correction or withdrawal creates a new immutable row.
+            total, latest = db.execute(
+                select(func.count(), func.max(NewsEvent.id)).where(*match)
+            ).one()
+            self.revision = digest((self.feed, self.day, self.profile, total, latest))
             recent = db.scalars(
                 select(NewsEvent)
                 .where(*match)

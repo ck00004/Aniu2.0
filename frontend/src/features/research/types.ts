@@ -16,7 +16,14 @@ export interface Options {
   max_age: number
   effort: 'low' | 'medium' | 'high' | 'max'
 }
+export interface NewsInput {
+  before: number
+  after: number
+  saved: number
+  references: number
+}
 export interface Usage {
+  news?: { requests: number, sources: Partial<Record<'jin10' | 'cls', NewsInput>> }
   active?:string[]
   events?:{role:string,kind:string,name:string,ms:number}[]
   tool_counts?:Record<string,number>

@@ -11,6 +11,7 @@ from typing import Literal, Annotated
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.services.token_estimator import estimate_messages_tokens, estimate_text_tokens
+from app.services.runs.news_context import NewsContext
 
 
 class ShadowSpec(BaseModel):
@@ -66,6 +67,7 @@ class Budget:
         self.cost = self.calls = self.reserved = 0
         self.repetitions = {}
         self.metrics = {}
+        self.news = NewsContext()
         self.stop = None
         self.events = []
         self.active = {}
@@ -180,6 +182,8 @@ class Budget:
                     str(body.get("model", ""))[:128],
                 )
                 self.cost += value
+                if actor == "strategy" and response is not None:
+                    self.news.observe(body.get("messages", []))
                 metric = self.metrics.setdefault(
                     role.get(),
                     dict(
@@ -205,6 +209,7 @@ class Budget:
             return dict(
                 seconds=round(monotonic() - self.start, 2),
                 tokens=self.cost,
+                news=self.news.report(),
                 tools=self.calls,
                 stages={
                     k: {**v, "efforts": list(v["efforts"])}

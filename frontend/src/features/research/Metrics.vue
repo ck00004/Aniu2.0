@@ -1,4 +1,5 @@
 <template>
+  <NewsUsage :usage="usage"/>
   <section class="rd-surface">
     <div class="rd-row"><h2>运行消耗</h2><small>含资讯预处理和后续复核，约数表示缺少完整用量回执。</small></div>
     <table>
@@ -22,6 +23,7 @@
 </template>
 <script setup lang="ts">
 import {computed} from 'vue'
+import NewsUsage from './NewsUsage.vue'
 import type {Usage} from './types'
 import {label} from './display'
 const eventNames:Record<string,string>={tool:'调用工具',start:'请求',done:'完成',failed:'失败'}

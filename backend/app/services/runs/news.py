@@ -13,9 +13,10 @@ from app.services.cls_news_service import cls_news_service
 from app.services.jin10_news_service import jin10_news_service
 from app.services.llm_service import llm_service
 from app.services.research.budget import BudgetExceeded, scope, stage
-from app.services.research.events import Feed
+from app.services.research.events import Feed, digest
 from app.services.research.profiles import for_role
 
+from . import news_context
 from .sources import merge_prefetched_contexts
 
 logger = logging.getLogger(__name__)
@@ -91,6 +92,7 @@ def prefetch_analysis_context(
     sources_meta: dict[str, Any] = {}
     configured_sources: list[str] = []
     used_sources: list[str] = []
+    blocks = []
 
     for source_key, context_text, meta in source_results:
         if meta is None:
@@ -98,8 +100,10 @@ def prefetch_analysis_context(
         configured_sources.append(source_key)
         sources_meta[source_key] = meta
         if context_text:
-            used_texts.append(context_text)
+            text = context_text.strip()
+            used_texts.append(text)
             used_sources.append(source_key)
+            blocks.append(news_context.describe(source_key, text, meta, current_time))
 
     if not sources_meta:
         return None, None
@@ -108,6 +112,7 @@ def prefetch_analysis_context(
         "sources": sources_meta,
         "configured_sources": configured_sources,
         "used_sources": used_sources,
+        "news_blocks": blocks,
     }
     return merge_prefetched_contexts(*used_texts), combined_meta
 
@@ -200,6 +205,8 @@ def prefetch_news_source_context(
     combined_meta["analysis_meta"] = dict(analysis_meta or {})
 
     if analysis_text:
+        if feed and not meta.get("incomplete"):
+            combined_meta["diagnosis_version"] = digest((feed.revision, analysis_text))
         if analysis_meta.get("status") != "cached":
             combined_meta["analysis_meta"]["status"] = "ok"
         combined_meta["analysis_meta"]["fallback_used"] = False

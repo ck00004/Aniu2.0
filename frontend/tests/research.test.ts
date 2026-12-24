@@ -2,7 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {parseBars,replay} from '../src/features/research/replay.ts'
 import {eventsQuery,decisionStatus,describe} from '../src/features/research/display.ts'
-import type {RecordDetail} from '../src/features/research/types.ts'
+import {newsUsage} from '../src/features/research/newsUsage.ts'
+import type {RecordDetail,Usage} from '../src/features/research/types.ts'
 
 const sample = [
   'symbol,time,price,volume,benchmark',
@@ -49,4 +50,34 @@ test('withdrawn or blocked drafts do not look submitted',()=>{
 test('a later budget stop preserves the fact that an earlier action was submitted',()=>{
   const d={usage:{stop:'过期'},execution:{overall_status:'UNKNOWN',trades:[{}]}} as unknown as RecordDetail
   assert.equal(decisionStatus(d),'部分已执行')
+})
+
+
+const stage = {requests: 1, tokens: 300, ms: 100, efforts: [], failures: 0, estimated: false}
+const baseUsage:Usage = {
+  tokens: 1050, seconds: 2, tools: 0,
+  stages: {jin10: stage, cls: {...stage, tokens: 150, estimated: true}, strategy: {...stage, tokens: 600}},
+}
+
+test('news usage keeps provider bills separate from attributed prompt estimates', () => {
+  const stats = newsUsage({...baseUsage, news: {requests: 2, sources: {
+    jin10: {before: 300, after: 180, saved: 120, references: 2},
+    cls: {before: 100, after: 100, saved: 0, references: 0},
+  }}})
+  assert.equal(stats.preprocessing, 450)
+  assert.equal(stats.estimated, true)
+  assert.deepEqual(stats.rows.map(r=>r.estimated), [false,true])
+  assert.deepEqual([stats.before,stats.after,stats.saved,stats.percent], [400,280,120,30])
+  assert.equal(stats.references, 2)
+  assert.equal(stats.requests, 2)
+})
+
+test('legacy usage has no savings data and an empty sample has no percentage', () => {
+  const legacy = newsUsage(baseUsage)
+  assert.equal(legacy.tracked, false)
+  assert.equal(legacy.preprocessing, 450)
+  const empty = newsUsage({...baseUsage, stages:{}, news:{requests:0, sources:{}}})
+  assert.equal(empty.tracked, true)
+  assert.equal(empty.percent, null)
+  assert.equal(empty.saved, 0)
 })

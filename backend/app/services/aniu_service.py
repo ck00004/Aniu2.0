@@ -65,6 +65,7 @@ from app.services.runs import (
     actions,
     details,
     news,
+    news_context,
     queries,
     reports,
     revisions,
@@ -3812,6 +3813,9 @@ class AniuService:
                 session=session,
                 run_id=run_id,
                 content=user_content,
+                news_blocks=news_context.locate(
+                    user_content, prefetched_context, prefetched_context_meta
+                ),
                 schedule_id=schedule_id,
                 schedule_name=getattr(settings, "schedule_name", None),
                 run_type=str(getattr(settings, "run_type", "analysis") or "analysis"),
@@ -3825,8 +3829,9 @@ class AniuService:
                     or AUTOMATION_DEFAULT_RECENT_MESSAGE_LIMIT
                 ),
             )
+            budget = scope.get()
             history_messages = self._build_persistent_session_history_messages(
-                history_records
+                history_records, news_meter=budget.news if budget else None
             )
             messages = self._build_persistent_session_prompt_messages(
                 session=session,
@@ -4082,7 +4087,7 @@ class AniuService:
             lines.insert(3, f"定时任务: {schedule_name}")
         source_overview = sources.build_prefetched_source_overview(
             prefetched_context_meta,
-            title="本轮资讯来源摘要",
+            title=news_context.OVERVIEW_TITLE,
         )
         if source_overview:
             lines.extend(["", source_overview])
@@ -4144,6 +4149,7 @@ class AniuService:
         schedule_name: str | None,
         run_type: str,
         trigger_source: str,
+        news_blocks: list[dict[str, Any]] | None = None,
     ) -> ChatMessageRecord:
         record = ChatMessageRecord(
             session_id=session.id,
@@ -4157,6 +4163,7 @@ class AniuService:
                 "schedule_id": schedule_id,
                 "schedule_name": schedule_name,
                 "run_type": run_type,
+                **({"news_blocks": news_blocks} if news_blocks else {}),
             },
         )
         db.add(record)
@@ -4282,9 +4289,13 @@ class AniuService:
         return int(db.scalar(stmt) or 0)
 
     def _build_persistent_session_history_messages(
-        self, records: list[ChatMessageRecord]
+        self,
+        records: list[ChatMessageRecord],
+        *,
+        news_meter: news_context.NewsContext | None = None,
     ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
+        indexed = []
         for record in records:
             if record.role not in {"user", "assistant", "system"}:
                 continue
@@ -4303,6 +4314,13 @@ class AniuService:
             if not content:
                 continue
             messages.append({"role": record.role, "content": content})
+            if (
+                record.role == "user"
+                and getattr(record, "source", None) == "automation_run"
+                and meta_payload.get("news_blocks")
+            ):
+                indexed.append((messages[-1], meta_payload["news_blocks"]))
+        (news_meter or news_context.NewsContext()).compact(indexed)
         return messages
 
     def _retrieve_persistent_session_memory_messages(
