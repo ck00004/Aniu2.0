@@ -12,6 +12,7 @@ from app.services.research import market_feed as feed
 def probe(client, symbol, now):
     report = {
         "symbol": symbol,
+        "gateway_port": getattr(getattr(client, "base_url", None), "port", None),
         "gateway": False,
         "heartbeat": False,
         "quote": False,
@@ -23,6 +24,10 @@ def probe(client, symbol, now):
         if info.get("service") != "aniu-marketd" or info.get("version") != 1:
             raise feed.FeedError("网关版本不匹配")
         report["gateway"] = True
+        capability = info.get("minute_capability")
+        report["minute_capability"] = (
+            capability if capability in feed.MINUTE_PATHS else "unknown"
+        )
     except feed.FeedError as e:
         report["error"] = str(e)
         return report
@@ -38,7 +43,12 @@ def probe(client, symbol, now):
         report["heartbeat_error"] = "心跳日期异常"
     live = feed.overview(client, [symbol], now, auction=True, minutes=True)
     if "intraday_minutes" in live:
-        report["ai_minutes"] = live["intraday_minutes"]["by_symbol"].get(symbol)
+        intraday = live["intraday_minutes"]
+        report["ai_minutes"] = intraday["by_symbol"].get(symbol)
+        if report["ai_minutes"] is None:
+            report["ai_minute_error"] = intraday["errors"].get(
+                symbol, "quote_unavailable"
+            )
     report["quote"] = bool(live["quotes"])
     report["quote_issues"] = live["issues"]
     available = live["quotes"] or live["auction_only"]

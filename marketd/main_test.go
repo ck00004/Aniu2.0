@@ -16,6 +16,10 @@ type sample struct {
 	invalid bool
 }
 
+func (f *sample) GetSecurityBars(uint16, uint8, string, uint16, uint16) (*proto.GetSecurityBarsReply, error) {
+	return nil, errors.New("unexpected security bars request")
+}
+
 func (f *sample) Connect() (*proto.Hello1Reply, error) { return nil, nil }
 
 func (f *sample) GetServerHeartbeat() (*proto.HeartBeatReply, error) {
@@ -167,7 +171,7 @@ func TestLiveMinuteBatchIsOptionalAndIndependent(t *testing.T) {
 		t.Fatal("unexpected minute request")
 	}
 	live := get(t, g, url+"&minutes=1", 200)["items"].([]any)
-	if live[1].(obj)["minute_error"] != "unavailable" || live[1].(obj)["price"] != float64(10) {
+	if live[1].(obj)["minute_error"] != "upstream_unavailable" || live[1].(obj)["price"] != float64(10) {
 		t.Fatal(live[1])
 	}
 	doc := live[0].(obj)["minutes"].(obj)

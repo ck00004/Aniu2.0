@@ -14,6 +14,16 @@ from .history import extract, query_spec
 
 VALID = re.compile(r"(?:60|68|00|30|92|43|83|87|88)[0-9]{4}")
 MINUTE_TOLERANCE = 120
+MINUTE_PATHS = ("history", "security_bars", "history+security_bars")
+GATEWAY_FAILURES = {
+    "upstream_connect_failed": "TDX 上游候选节点均未建立可用连接",
+    "upstream_timeout": "TDX 上游请求超时",
+    "upstream_unavailable": "行情上游连接或协议失败",
+    "invalid_data": "上游数据异常",
+    "no_bars": "区间内未返回分钟线",
+    "no_bars_both": "TDX 历史和普通分钟线接口在该区间均未返回数据",
+    "truncated": "分钟线达到单次返回上限",
+}
 MINUTE_USAGE = (
     "时间为上海时间的分钟结束标签。is_closed=false 表示尚未确认收盘，"
     "只供盘中分析，量额仍会变化，不得作为完整分钟指标、收盘确认信号或回测输入。"
@@ -63,13 +73,7 @@ def request(client, route, **params):
             raise FeedError("网关认证失败")
         if r.status_code == 502:
             raise FeedError(
-                {
-                    "upstream_connect_failed": "TDX 上游候选节点均未建立可用连接",
-                    "upstream_timeout": "TDX 上游请求超时",
-                    "invalid_data": "上游数据异常",
-                    "no_bars": "区间内未返回分钟线",
-                    "truncated": "分钟线达到单次返回上限",
-                }.get(r.text.strip(), "行情上游连接或协议失败")
+                GATEWAY_FAILURES.get(r.text.strip(), "行情上游连接或协议失败")
             )
         r.raise_for_status()
         doc = r.json()
@@ -190,6 +194,7 @@ def overview(client, codes, now, *, auction=False, indices=False, minutes=False)
             "usage": MINUTE_USAGE,
             "unit": "shares",
             "by_symbol": {},
+            "errors": {},
             "missing": [],
         }
     if not trading:
@@ -258,6 +263,10 @@ def overview(client, codes, now, *, auction=False, indices=False, minutes=False)
                         if minutes_data:
                             output["intraday_minutes"]["by_symbol"][row["symbol"]] = (
                                 minutes_data
+                            )
+                        else:
+                            output["intraday_minutes"]["errors"][row["symbol"]] = (
+                                _minute_issue(row)
                             )
                 except (KeyError, ValueError, TypeError):
                     continue
@@ -444,6 +453,21 @@ def _minute_rows(doc, code, start, end, received):
     return rows, ref, source, excluded
 
 
+def _minute_issue(row):
+    """Only pass known error codes to diagnostics and the analysis model."""
+    reason = row.get("minute_error")
+    if isinstance(reason, str) and reason in GATEWAY_FAILURES:
+        return reason
+    if "minutes" in row:
+        return "stale_or_invalid"
+    return "unavailable" if reason else "missing_minutes"
+
+
+def _minute_path(doc):
+    path = doc.get("minute_path")
+    return path if path in MINUTE_PATHS else "unknown"
+
+
 def _live_sample(quote, received):
     """Return only fresh observations, with explicit closure flags, for AI."""
     if not _intraday(received):
@@ -469,6 +493,7 @@ def _live_sample(quote, received):
         return {
             "as_of": ref.isoformat(),
             "clock_source": source,
+            "minute_path": _minute_path(quote["minutes"]),
             "rows": fresh,
             "quarantined": excluded,
         }
@@ -510,6 +535,7 @@ def load_minutes(client, codes, start, end, *, audit=False):
             "skipped_unclosed": forming[-1]["time"] if forming else None,
         }
         if audit:
+            stats[code]["minute_path"] = _minute_path(doc)
             stats[code]["latest"] = bars[-1]
             stats[code]["last_closed"] = closed[-1]["time"] if closed else None
             stats[code]["forming_times"] = [bar["time"] for bar in forming]

@@ -396,7 +396,9 @@ def test_probe_checks_heartbeat_and_minute_records_independently():
     assert not result["minutes"] and "时间" in result["error"]
 
 
-def minute_fixture(monkeypatch, clock, bars, code="600988", delay=0, quote_clock=None):
+def minute_fixture(
+    monkeypatch, clock, bars, code="600988", delay=0, quote_clock=None, minute_path=None
+):
     received = datetime.fromisoformat("2026-12-24T" + clock).replace(tzinfo=SHANGHAI_TZ)
     local = received + timedelta(seconds=delay)
 
@@ -415,6 +417,8 @@ def minute_fixture(monkeypatch, clock, bars, code="600988", delay=0, quote_clock
             "adjust": "none",
             "rows": bars,
         }
+        if minute_path:
+            doc["minute_path"] = minute_path
         if quote_clock:
             doc.update(
                 as_of="2026-12-24T" + quote_clock + "+08:00", clock_source="quote"
@@ -639,6 +643,7 @@ def test_no_bad_minute_fallback_to_ai(monkeypatch):
         r = feed.overview(c, ["600988"], now, minutes=True)
     assert r["complete"] and r["intraday_minutes"]["missing"] == ["600988"]
     assert not r["intraday_minutes"]["by_symbol"]
+    assert r["intraday_minutes"]["errors"]["600988"] == "stale_or_invalid"
 
 
 def test_simulator_and_extractor_block_explicitly_unclosed_inputs():
@@ -669,3 +674,84 @@ def test_simulator_and_extractor_block_explicitly_unclosed_inputs():
     assert extract(payload, ["600988"], day, day).splitlines()[1:] == [
         "600988,2026-12-24 10:13:00,34.2,100"
     ]
+
+
+@pytest.mark.parametrize("code", ["600988", "600000"])
+def test_security_bars_keep_live_status_out_of_replay(monkeypatch, code):
+    bars = [
+        minute_row("14:20:00", is_closed=True),
+        minute_row("14:21:00", is_closed=False),
+    ]
+    c, now = minute_fixture(
+        monkeypatch,
+        "14:20:03",
+        bars,
+        code,
+        quote_clock="14:20:00",
+        minute_path="security_bars",
+    )
+    with c:
+        report = probe(c, code, now)
+        replay = feed.load_minutes(c, [code], now.date(), now.date())
+    assert report["ai_minutes"]["minute_path"] == "security_bars"
+    assert report["ai_minutes"]["rows"][-1]["is_closed"] is False
+    assert report["minute_stats"]["minute_path"] == "security_bars"
+    assert (
+        report["backtest_excludes_forming"] and report["minute_stats"]["accepted"] == 1
+    )
+    assert "14:20:00" in replay["csv_text"] and "14:21:00" not in replay["csv_text"]
+
+
+@pytest.mark.parametrize(
+    "reason,issue",
+    [
+        ("no_bars_both", "no_bars_both"),
+        ("upstream_timeout", "upstream_timeout"),
+        ("invalid_data", "invalid_data"),
+        ("unavailable", "unavailable"),
+        ("unknown raw message", "unavailable"),
+        (None, "missing_minutes"),
+    ],
+)
+def test_probe_explains_empty_minutes_without_losing_quote(monkeypatch, reason, issue):
+    now = NOW.replace(hour=14, minute=20, second=3)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(feed, "datetime", Clock)
+
+    def respond(req):
+        if req.url.path == "/health":
+            data = dict(
+                service="aniu-marketd",
+                version=1,
+                minute_capability="history+security_bars",
+            )
+        elif req.url.path == "/v1/heartbeat":
+            data = dict(server_day=20260105)
+        elif req.url.path == "/v1/overview":
+            item = dict(quote("600988"), clock="14:20:00.000")
+            if reason:
+                item["minute_error"] = reason
+            data = dict(server_day=20260105, items=[item])
+        else:
+            assert req.url.path == "/v1/minutes"
+            return httpx.Response(502, text="no_bars_both")
+        return httpx.Response(
+            200, json=dict(source="gotdx", received_at=now.isoformat(), **data)
+        )
+
+    with httpx.Client(
+        base_url="http://test.invalid:18765", transport=httpx.MockTransport(respond)
+    ) as c:
+        report = probe(c, "600988", now)
+    assert (
+        report["gateway_port"] == 18765
+        and report["minute_capability"] == "history+security_bars"
+    )
+    assert report["quote"] and not report["minutes"]
+    assert report["ai_minutes"] is None and report["ai_minute_error"] == issue
+    assert "均未返回" in report["error"] and "unknown raw message" not in str(report)

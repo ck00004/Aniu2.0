@@ -35,12 +35,14 @@ ANIU_MX_BREADTH=false
 
 | 诊断字段 | 通过时说明 | 失败时先检查 |
 | --- | --- | --- |
-| `gateway` | 本机能访问指定版本的网关 | 进程、地址、端口、令牌 |
+| `gateway`、`gateway_port` | 能访问配置的网关，端口和启动参数相符 | 进程、地址、端口、令牌 |
+| `minute_capability` | `history+security_bars` 表示当前进程支持两个分钟接口 | `unknown` 时检查是否仍在运行旧网关 |
 | `heartbeat`、`same_day` | 获得上游心跳，日期与上海当天相符 | 网关日志、主站连接及握手、服务器日期 |
 | `quote`、`quote_issues` | 取得可核验的常规行情快照 | 交易日历、报价时钟、代码、是否停牌 |
 | `minutes`、`gaps` | 近六个自然日内读到可解析的未复权分钟线 | 日期覆盖、成交量单位、缺条和截断 |
 | `minute_stats` | `received` 为原始条数，`accepted` 为已收盘条数，`forming` 为未收盘条数，`quarantined` 为隔离条数 | 核对 `as_of`、`clock_source`、`last_closed`、`forming_times` |
 | `ai_minutes` | 盘中按 AI 分析任务相同的路径读取，每只股票最多展示最近三条 | 网关版本、交易时段、标的报价时钟和分钟线可用性 |
+| `ai_minute_error` | 盘中未取得可用分钟线时给出原因，报价独立判定 | `no_bars_both` 表示两路都空，`invalid_data` 表示网关校验失败，`stale_or_invalid` 表示后端未通过时效或格式检查 |
 | `backtest_excludes_forming` | 逐条比对同一次分钟查询的未收盘时间与回测 CSV，交集为空时为 `true` | 没有未收盘样本时为 `null`，不能据此判断过滤是否生效 |
 | `auction` | `indicative` 表示取得竞价参考快照 | 输入时段、上游是否提供、快照是否过期 |
 
@@ -76,6 +78,20 @@ ANIU_MX_BREADTH=false
 
 选择研究轮次后点击 **读取 gotdx 分钟线**。按计划和快照选取最多 12 个代码，从决策日查到第 7 个自然日后，截止今天。网关按最多四个自然日分段，单段达到 1,000 条则拒绝采用。按未复权价格（元）和单分钟成交量（股）处理，核对时间、代码、重复记录及成交额与量价关系。
 
+### 分钟接口返回空数据时
+
+网关先调用 gotdx 的 `StockHistoryKLine` 按日期取数。查询起点在最近八个自然日内，且整个区间没有记录时，网关再用同一行情源的 `GetSecurityBars` 读取未复权的 1 分钟 K 线，按请求日期截取。若历史接口已经返回往日记录，但查询范围内的今天完全缺失，则仅补查今天。当日查询最多一页 240 条，跨日查询最多四页，每页 600 条。两路共用并发限制、量价检查和收盘判定。不会用报价或逐笔数据合成分钟线，也不会用另一条接口覆盖历史接口返回的异常记录。
+
+`ai_minutes.minute_path` 和 `minute_stats.minute_path` 分别标记盘中样本和区间查询实际采用的接口。两次请求独立，结果可以不同。
+
+| `minute_path` | 数据来源 |
+| --- | --- |
+| `history` | 仅使用按日期返回的分钟线 |
+| `security_bars` | 按日期查询为空，改用按偏移量返回的分钟线 |
+| `history+security_bars` | 保留往日历史记录，仅用普通分钟接口补充今天 |
+
+两路在请求区间内都为空时，`/v1/minutes` 返回 HTTP 502 和 `no_bars_both`，`/v1/overview` 保留有效报价并设置对应标的的 `minute_error`。网关日志中的 `symbol`、`start`、`end`、`history_rows`、`security_start` 和 `security_rows` 可用于核对补查范围和条数。某一天缺失时仍须检查 `gaps`。
+
 ### 分钟线时间与收盘状态
 
 `/v1/minutes` 按上海时间返回分钟结束标签。网关在请求分钟线前优先取同一标的、心跳日期一致的报价时钟作为 `as_of`，标记 `clock_source=quote`。报价落后超过 120 秒、超前超过 5 秒或缺失时，回退到网关发起查询时刻，标记 `gateway`。旧网关只提供 `received_at` 时用它兼容历史读取。后端单独核验 HTTP 回包是否在 60 秒内。分钟线收盘状态由时间推断，上游协议没有提供最终结算标志。
@@ -88,7 +104,7 @@ ANIU_MX_BREADTH=false
 
 例如 10:13:35 取得 09:31 至 10:14 共 44 条，盘中分析可读取 10:14 的未收盘价量，回测仅采用截至 10:13 的 43 条。延迟到达不会把上游标记为未收盘的快照转成已收盘。只有未收盘数据时，验收会显示 `has_closed_minutes=false`，读取回测历史会提示尚未收盘。价格、成交量、身份、日期和顺序校验仍生效。
 
-启用 gotdx 后，盘中分析任务通过 `/v1/overview?symbols=600988&minutes=1` 批量获取自选报价与最近的分钟线。每个有效报价额外发起一次当日分钟查询，共用四个网关并发名额。缺失标的列入 `intraday_minutes.missing`，常规报价单独核验。分析模型可以使用未收盘的价格和截至当时的量额，不能用它确认整分钟信号。独立交易任务和影子策略输入不附带这组盘中数据。
+启用 gotdx 后，盘中分析任务通过 `/v1/overview?symbols=600988&minutes=1` 批量获取自选报价与最近的分钟线。每个有效报价先查当日历史分钟线，空结果按上述规则补查，共用四个网关并发名额。缺失标的列入 `intraday_minutes.missing`，常规报价单独核验。分析模型可以使用未收盘的价格和截至当时的量额，不能用它确认整分钟信号。独立交易任务和影子策略输入不附带这组盘中数据。
 
 回测继续兼容原四列 CSV。手工导入带有可选列 `is_closed` 时，每行必须为 `true` 或 `1`，含未来时间的文件也会被拒绝。没有标记的旧文件无法还原历史采样时的收盘状态，应使用原始已收盘数据。
 
@@ -101,11 +117,11 @@ ANIU_MX_BREADTH=false
 (cd backend && .venv/bin/python -m pytest -q tests/test_market_feed.py tests/test_portfolio_lab.py tests/test_research_guidance.py)
 ```
 
-重新编译启动 Go 网关并重启 Python 后端。也可在另一终端单独运行 `(cd marketd && go run . -listen 127.0.0.1:18765)`，随后在项目根目录执行下列命令。使用默认网关时把端口改为 8765。
+重新编译启动 Go 网关并重启 Python 后端。也可在另一终端单独运行 `(cd marketd && go run . -listen 127.0.0.1:18766)`，随后在项目根目录执行下列命令。使用默认网关时把端口改为 8765。
 
 ```bash
 cd backend
-export ANIU_GOTDX_URL=http://127.0.0.1:18765
+export ANIU_GOTDX_URL=http://127.0.0.1:18766
 for symbol in 600988 600000; do
   .venv/bin/python -m scripts.audit_market --symbol "$symbol" --require-forming
 done

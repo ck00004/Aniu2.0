@@ -26,6 +26,7 @@ import (
 )
 
 type feed interface {
+	GetSecurityBars(uint16, uint8, string, uint16, uint16) (*proto.GetSecurityBarsReply, error)
 	Connect() (*proto.Hello1Reply, error)
 	GetServerHeartbeat() (*proto.HeartBeatReply, error)
 	StockIndexInfo(uint8, string) (*proto.GetIndexInfoReply, error)
@@ -236,10 +237,14 @@ func (g *gateway) minutes(ctx context.Context, code, from, to string, snapshot o
 	day, _ := snapshot["server_day"].(uint32)
 	clock, _ := snapshot["clock"].(string)
 	asOf, source := minuteReference(time.Now(), day, clock)
+	return g.minuteSeries(ctx, m, code, a, b, asOf, source)
+}
+
+func (g *gateway) minuteSeries(ctx context.Context, m uint8, code string, a, b, asOf time.Time, source string) (obj, error) {
 	// Split on calendar days as well as the protocol's 1000-record limit.
-	var data []obj
-	var previous time.Time
-	quarantined := 0
+	var bars []proto.HistoryKLineBar
+	today := dateNumber(asOf)
+	hasToday := false
 	for cursor := a; !cursor.After(b); {
 		end := cursor.AddDate(0, 0, 3)
 		if end.After(b) {
@@ -258,36 +263,78 @@ func (g *gateway) minutes(ctx context.Context, code, from, to string, snapshot o
 		}
 		for _, r := range rows {
 			day := dateNumber(r.DateTime)
-			if r.Vol > 0 && r.Amount > 0 {
-				avg := r.Amount / float64(r.Vol)
-				if avg < r.Low*0.97 || avg > r.High*1.03 {
-					return nil, errors.New("volume unit conflict")
-				}
-			}
-			if day < dateNumber(cursor) || day > dateNumber(end) || !price(r.Close) || r.DateTime.Second() != 0 {
+			if day < dateNumber(cursor) || day > dateNumber(end) {
 				return nil, errors.New("invalid bar")
 			}
-			// gotdx provides exchange wall time. Keep the same label on the wire.
-			label := r.DateTime.Format(time.DateTime)
-			endTime, err := time.ParseInLocation(time.DateTime, label, shanghai)
-			if err != nil || !endTime.After(previous) {
-				return nil, errors.New("invalid bar")
-			}
-			previous = endTime
-			if !withinMinuteWindow(asOf, endTime) {
-				quarantined++
-				continue
-			}
-			closed, state := !endTime.After(asOf), "closed"
-			if !closed {
-				state = "forming"
-			}
-			data = append(data, obj{
-				"time": label, "price": math.Round(r.Close*10000) / 10000,
-				"volume": r.Vol, "amount": r.Amount, "is_closed": closed, "status": state,
-			})
+			hasToday = hasToday || day == today
 		}
+		bars = append(bars, rows...)
 		cursor = end.AddDate(0, 0, 1)
+	}
+
+	// Only fill an empty recent interval or a completely absent current day.
+	// Never replace a non-empty day or retry a rejected payload as empty.
+	path := "history"
+	recent := dateNumber(a) >= dateNumber(asOf.AddDate(0, 0, -7))
+	missingToday := dateNumber(b) == today && !hasToday
+	if recent && (len(bars) == 0 || missingToday) {
+		start := dateNumber(a)
+		if len(bars) > 0 {
+			start = today
+		}
+		extra, err := g.recentMinutes(ctx, m, code, start, dateNumber(b), today)
+		log.Printf("minutes symbol=%s start=%s end=%s history_rows=%d security_start=%d security_rows=%d error=%v",
+			code, a.Format(time.DateOnly), b.Format(time.DateOnly), len(bars), start, len(extra), err)
+		if err != nil {
+			return nil, err
+		}
+		if len(bars) == 0 && len(extra) == 0 {
+			return nil, errNoBarsBoth
+		}
+		if len(extra) > 0 {
+			path = "security_bars"
+			if len(bars) > 0 {
+				path = minuteCapability
+			}
+			bars = append(bars, extra...)
+		}
+	}
+
+	var data []obj
+	var previous time.Time
+	quarantined := 0
+	for _, r := range bars {
+		if r.Vol > 1e12 || math.IsNaN(r.Amount) || math.IsInf(r.Amount, 0) || r.Amount < 0 {
+			return nil, errors.New("invalid bar")
+		}
+		if r.Vol > 0 && r.Amount > 0 {
+			avg := r.Amount / float64(r.Vol)
+			if avg < r.Low*0.97 || avg > r.High*1.03 {
+				return nil, errors.New("volume unit conflict")
+			}
+		}
+		if !price(r.Close) || r.DateTime.Second() != 0 {
+			return nil, errors.New("invalid bar")
+		}
+		// gotdx provides exchange wall time. Keep the same label on the wire.
+		label := r.DateTime.Format(time.DateTime)
+		endTime, err := time.ParseInLocation(time.DateTime, label, shanghai)
+		if err != nil || !endTime.After(previous) {
+			return nil, errors.New("invalid bar")
+		}
+		previous = endTime
+		if !withinMinuteWindow(asOf, endTime) {
+			quarantined++
+			continue
+		}
+		closed, state := !endTime.After(asOf), "closed"
+		if !closed {
+			state = "forming"
+		}
+		data = append(data, obj{
+			"time": label, "price": math.Round(r.Close*10000) / 10000,
+			"volume": r.Vol, "amount": r.Amount, "is_closed": closed, "status": state,
+		})
 	}
 	if len(data) == 0 && quarantined != 0 {
 		return nil, errors.New("invalid bar")
@@ -296,7 +343,7 @@ func (g *gateway) minutes(ctx context.Context, code, from, to string, snapshot o
 		return nil, errors.New("no bars")
 	}
 	return obj{"symbol": code, "period": "1m", "adjust": "none", "unit": "shares",
-		"as_of": asOf.Format(time.RFC3339), "clock_source": source, "quarantined": quarantined, "rows": data}, nil
+		"minute_path": path, "as_of": asOf.Format(time.RFC3339), "clock_source": source, "quarantined": quarantined, "rows": data}, nil
 }
 
 // Optional live context reuses verified batch quotes and the existing four slots.
@@ -319,7 +366,8 @@ func (g *gateway) attachMinutes(ctx context.Context, overview obj) {
 			ref := obj{"server_day": day, "clock": item["clock"]}
 			doc, err := g.minutes(ctx, item["symbol"].(string), date, date, ref)
 			if err != nil {
-				item["minute_error"] = "unavailable"
+				item["minute_error"] = failureReason(err)
+				log.Printf("overview minutes symbol=%s date=%s: %v", item["symbol"], date, err)
 				return
 			}
 			rows := doc["rows"].([]obj)
@@ -329,6 +377,27 @@ func (g *gateway) attachMinutes(ctx context.Context, overview obj) {
 		})
 	}
 	wg.Wait()
+}
+
+func failureReason(err error) string {
+	reason := "upstream_unavailable"
+	if errors.Is(err, gotdx.ErrNoReachableHosts) || strings.Contains(err.Error(), "no connection to any candidate") {
+		reason = "upstream_connect_failed"
+	} else if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
+		reason = "upstream_timeout"
+	}
+	if errors.Is(err, errNoBarsBoth) {
+		return "no_bars_both"
+	}
+	switch err.Error() {
+	case "no bars":
+		reason = "no_bars"
+	case "unavailable or truncated":
+		reason = "truncated"
+	case "identity mismatch", "invalid heartbeat", "invalid bar", "volume unit conflict", "range", "batch size", "invalid symbol":
+		reason = "invalid_data"
+	}
+	return reason
 }
 
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -347,7 +416,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var err error
 	switch r.URL.Path {
 	case "/health":
-		result = obj{"service": "aniu-marketd", "version": 1}
+		result = obj{"service": "aniu-marketd", "version": 1, "minute_capability": minuteCapability}
 	case "/v1/heartbeat":
 		if !g.acquire(ctx) {
 			http.Error(w, "busy", 503)
@@ -397,21 +466,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		log.Printf("%s: %v", r.URL.Path, err)
-		reason := "upstream_unavailable"
-		if errors.Is(err, gotdx.ErrNoReachableHosts) || strings.Contains(err.Error(), "no connection to any candidate") {
-			reason = "upstream_connect_failed"
-		} else if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
-			reason = "upstream_timeout"
-		}
-		switch err.Error() {
-		case "no bars":
-			reason = "no_bars"
-		case "unavailable or truncated":
-			reason = "truncated"
-		case "identity mismatch", "invalid heartbeat", "invalid bar", "volume unit conflict", "range", "batch size", "invalid symbol":
-			reason = "invalid_data"
-		}
-		http.Error(w, reason, 502)
+		http.Error(w, failureReason(err), 502)
 		return
 	}
 	result["source"] = "gotdx"
