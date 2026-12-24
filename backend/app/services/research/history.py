@@ -33,12 +33,19 @@ def query_spec(record):
 
 def extract(payload, codes, start, stop):
     joined = {}
+    unclosed = set()
     for row in table_rows(payload):
         code = str(row.get("证券代码", "")).split(".")[0]
         ts = row.get("交易时间") or row.get("时间")
         if code not in codes or not ts or ":" not in str(ts):
             continue
         key = (code, str(ts))
+        if row.get("is_closed", True) is not True:
+            unclosed.add(key)
+            joined.pop(key, None)
+            continue
+        if key in unclosed:
+            continue
         record = joined.setdefault(key, dict(symbol=code, time=ts))
         for field, value in row.items():
             if field in ("收盘价", "成交价"):
@@ -62,6 +69,8 @@ def extract(payload, codes, start, stop):
             nodes.extend(row[:50000])
             continue
         if not isinstance(row, dict):
+            continue
+        if row.get("is_closed", True) is not True:
             continue
         code = str(
             row.get("symbol") or row.get("SECURITY_CODE") or row.get("证券代码") or ""

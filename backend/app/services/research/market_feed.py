@@ -13,6 +13,12 @@ from app.services.trading_calendar_service import trading_calendar_service
 from .history import extract, query_spec
 
 VALID = re.compile(r"(?:60|68|00|30|92|43|83|87|88)[0-9]{4}")
+MINUTE_TOLERANCE = 120
+MINUTE_USAGE = (
+    "时间为上海时间的分钟结束标签。is_closed=false 表示尚未确认收盘，"
+    "只供盘中分析，量额仍会变化，不得作为完整分钟指标、收盘确认信号或回测输入。"
+    "超前超过 60 秒的记录需复核。缺失时不要补造数据。"
+)
 
 
 class FeedError(ValueError):
@@ -158,7 +164,11 @@ def _auction(item, now):
     )
 
 
-def overview(client, codes, now, *, auction=False, indices=False):
+def _intraday(at):
+    return time(9, 30) <= at.time() < time(11, 30) or time(13) <= at.time() < time(15)
+
+
+def overview(client, codes, now, *, auction=False, indices=False, minutes=False):
     codes = list(dict.fromkeys(codes))
     output = dict(
         source="gotdx",
@@ -174,6 +184,14 @@ def overview(client, codes, now, *, auction=False, indices=False):
     requested = [c for c in codes if VALID.fullmatch(c)]
     day = now.strftime("%Y%m%d")
     trading = _session(now.date().isoformat())
+    live = trading and minutes and _intraday(now)
+    if live:
+        output["intraday_minutes"] = {
+            "usage": MINUTE_USAGE,
+            "unit": "shares",
+            "by_symbol": {},
+            "missing": [],
+        }
     if not trading:
         output["issues"].append("非已知交易日，不使用旧快照")
     started = monotonic()
@@ -185,9 +203,10 @@ def overview(client, codes, now, *, auction=False, indices=False):
             output["issues"].append("行情采集超时")
             break
         try:
-            doc = request(
-                client, "/v1/overview", symbols=",".join(batch), auction=int(auction)
-            )
+            params = {"symbols": ",".join(batch), "auction": int(auction)}
+            if live:
+                params["minutes"] = 1
+            doc = request(client, "/v1/overview", **params)
             if str(doc.get("server_day")) != day:
                 raise FeedError("行情服务器日期未确认")
             observed = datetime.fromisoformat(doc["received_at"]).astimezone(
@@ -233,6 +252,13 @@ def overview(client, codes, now, *, auction=False, indices=False):
                     if auction:
                         data["auction"] = auction_data
                     output["quotes"].append(data)
+                    if live:
+                        # Failure here must not discard an independently valid quote.
+                        minutes_data = _live_sample(row, observed)
+                        if minutes_data:
+                            output["intraday_minutes"]["by_symbol"][row["symbol"]] = (
+                                minutes_data
+                            )
                 except (KeyError, ValueError, TypeError):
                     continue
         except (KeyError, TypeError, ValueError, AttributeError) as e:
@@ -258,6 +284,11 @@ def overview(client, codes, now, *, auction=False, indices=False):
         if len(output["indices"]) < 3:
             output["issues"].append("指数覆盖不完整")
     by_code = {q["symbol"]: q for q in output["quotes"]}
+    if live:
+        minute_context = output["intraday_minutes"]
+        minute_context["missing"] = [
+            c for c in codes if c not in minute_context["by_symbol"]
+        ]
     output["missing"] = [c for c in codes if c not in by_code]
     by_code.update({r["symbol"]: r for r in output["auction_only"]})
     output["auction_missing"] = [
@@ -283,7 +314,7 @@ def watch_codes(watch):
     return codes
 
 
-def watch_report(watch, now):
+def watch_report(watch, now, minutes=False):
     if not isinstance(watch, dict):
         watch = {}
     try:
@@ -295,6 +326,7 @@ def watch_report(watch, now):
                 now,
                 auction="09:15" <= now.strftime("%H:%M") < "09:30",
                 indices=True,
+                minutes=minutes,
             )
     except FeedError as e:
         return dict(
@@ -329,9 +361,126 @@ def history(client, record):
     return load_minutes(client, *query_spec(record))
 
 
-def load_minutes(client, codes, start, end):
+def _minute_rows(doc, code, start, end, received):
+    """Classify once using the market snapshot, never the later consumer clock."""
+    if (
+        not isinstance(doc, dict)
+        or doc.get("symbol") != code
+        or doc.get("unit") != "shares"
+        or doc.get("period") != "1m"
+        or doc.get("adjust") != "none"
+        or not isinstance(doc.get("rows"), list)
+    ):
+        raise FeedError("代码、周期、复权或单位不符")
+    # During a rolling upgrade an older gateway may only have received_at.
+    source = doc.get("clock_source", "received_at")
+    ref = received
+    if "as_of" in doc or source != "received_at":
+        stamp = datetime.fromisoformat(doc["as_of"])
+        if stamp.tzinfo is None or source not in ("quote", "gateway"):
+            raise FeedError("分钟行情时钟来源异常")
+        ref = stamp.astimezone(SHANGHAI_TZ)
+        # Quote freshness plus the gateway request deadline. This is independent
+        # of the allowed lead of an end-labelled minute over the quote clock.
+        if (
+            ref.date() != received.date()
+            or not -5 <= (received - ref).total_seconds() <= 138
+        ):
+            raise FeedError("分钟行情快照时间异常")
+    excluded = doc.get("quarantined", 0)
+    if type(excluded) is not int or excluded < 0:
+        raise FeedError("隔离条数异常")
+    previous = None
+    rows = []
+    for bar in doc["rows"]:
+        if not isinstance(bar, dict):
+            raise FeedError("分钟行情格式异常")
+        ts = datetime.strptime(bar["time"], "%Y-%m-%d %H:%M:%S").replace(
+            tzinfo=SHANGHAI_TZ
+        )
+        hm = ts.strftime("%H:%M")
+        if (
+            not start <= ts.date() <= end
+            or ts.second
+            or not ("09:30" <= hm <= "11:30" or "13:00" <= hm <= "15:00")
+            or (previous is not None and ts <= previous)
+            or not _valid_price(bar["price"])
+            or type(bar["volume"]) is not int
+            or not 0 <= bar["volume"] <= 10**12
+            or ("is_closed" in bar and type(bar["is_closed"]) is not bool)
+            or ("as_of" in doc and "is_closed" not in bar)
+        ):
+            raise FeedError("分钟行情时间、价格、成交量或收盘标记异常")
+        previous = ts
+        ahead = (ts - ref).total_seconds()
+        if ahead > 0 and (
+            ahead > MINUTE_TOLERANCE
+            or ts.date() != ref.date()
+            or not _intraday(ref)
+            or not _session(ref.date().isoformat())
+        ):
+            excluded += 1
+            continue
+        # A false flag is sticky, even if a delayed response crosses the boundary.
+        closed = ahead <= 0 and bar.get("is_closed", True)
+        row = {
+            "symbol": code,
+            "time": ts.strftime("%Y-%m-%d %H:%M:%S"),
+            "price": bar["price"],
+            "volume": bar["volume"],
+            "is_closed": closed,
+            "status": "closed" if closed else "forming",
+        }
+        if "amount" in bar:
+            amount = bar["amount"]
+            if type(amount) not in (int, float) or not isfinite(amount) or amount < 0:
+                raise FeedError("分钟行情成交额异常")
+            row["amount"] = amount
+        if ahead > 60:
+            row["time_warning"] = "超前超过 60 秒，需复核"
+        rows.append(row)
+    if not rows:
+        raise FeedError(f"{code} 无有效分钟数据，隔离 {excluded} 条")
+    return rows, ref, source, excluded
+
+
+def _live_sample(quote, received):
+    """Return only fresh observations, with explicit closure flags, for AI."""
+    if not _intraday(received):
+        return None
+    try:
+        day = received.date()
+        rows, ref, source, excluded = _minute_rows(
+            quote["minutes"], quote["symbol"], day, day, received
+        )
+        if source == "quote" and ref.time() != time.fromisoformat(quote["clock"]):
+            return None
+        fresh = [
+            row
+            for row in rows[-3:]
+            if (
+                received
+                - datetime.fromisoformat(row["time"]).replace(tzinfo=SHANGHAI_TZ)
+            ).total_seconds()
+            <= 120
+        ]
+        if not fresh:
+            return None
+        return {
+            "as_of": ref.isoformat(),
+            "clock_source": source,
+            "rows": fresh,
+            "quarantined": excluded,
+        }
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return None
+
+
+def load_minutes(client, codes, start, end, *, audit=False):
+    """Build a closed-only replay. Diagnostics may also inspect live rows."""
     rows = []
     gaps = []
+    stats = {}
     started = monotonic()
     for code in codes:
         if monotonic() - started > 70:
@@ -343,45 +492,38 @@ def load_minutes(client, codes, start, end):
             start=start.isoformat(),
             end=end.isoformat(),
         )
-        if (
-            doc.get("symbol") != code
-            or doc.get("unit") != "shares"
-            or doc.get("period") != "1m"
-            or doc.get("adjust") != "none"
-        ):
-            raise FeedError("代码、周期、复权或单位不符")
+        received = datetime.fromisoformat(doc["received_at"]).astimezone(SHANGHAI_TZ)
+        bars, ref, source, excluded = _minute_rows(doc, code, start, end, received)
+        closed = [bar for bar in bars if bar["is_closed"] is True]
+        forming = [bar for bar in bars if bar["is_closed"] is False]
+        if not closed and not audit:
+            raise FeedError(f"{code} 仅有未收盘分钟线，不能回测")
+        rows.extend(closed)
+        stats[code] = {
+            "received_at": doc["received_at"],
+            "as_of": ref.isoformat(),
+            "clock_source": source,
+            "received": len(bars) + excluded,
+            "accepted": len(closed),
+            "forming": len(forming),
+            "quarantined": excluded,
+            "skipped_unclosed": forming[-1]["time"] if forming else None,
+        }
+        if audit:
+            stats[code]["latest"] = bars[-1]
+            stats[code]["last_closed"] = closed[-1]["time"] if closed else None
+            stats[code]["forming_times"] = [bar["time"] for bar in forming]
         counts = {}
-        now = datetime.now(SHANGHAI_TZ)
-        for bar in doc["rows"]:
-            ts = datetime.strptime(bar["time"], "%Y-%m-%d %H:%M:%S").replace(
-                tzinfo=SHANGHAI_TZ
-            )
-            hm = ts.strftime("%H:%M")
-            if (
-                not start <= ts.date() <= end
-                or ts > now
-                or ts.second
-                or not ("09:30" <= hm <= "11:30" or "13:00" <= hm <= "15:00")
-                or not _valid_price(bar["price"])
-                or type(bar["volume"]) != int
-                or bar["volume"] < 0
-            ):
-                raise FeedError("分钟行情时间、价格或成交量异常")
-            counts[ts.date()] = counts.get(ts.date(), 0) + 1
-            rows.append(
-                dict(
-                    symbol=code,
-                    time=bar["time"],
-                    price=bar["price"],
-                    volume=bar["volume"],
-                )
-            )
-        if not counts:
-            raise FeedError(f"{code} 无分钟数据")
+        for bar in closed:
+            day = bar["time"][:10]
+            counts[day] = counts.get(day, 0) + 1
         for i in range((end - start).days + 1):
-            d = start + timedelta(days=i)
-            if _session(d.isoformat()) and counts.get(d, 0) < 240:
-                gaps.append(f"{code} {d} · {counts.get(d, 0)} 条")
-    return dict(
-        csv_text=extract({"data": rows}, codes, start, end), source="gotdx", gaps=gaps
-    )
+            day = (start + timedelta(days=i)).isoformat()
+            if _session(day) and counts.get(day, 0) < 240:
+                gaps.append(f"{code} {day} · {counts.get(day, 0)} 条")
+    return {
+        "csv_text": extract({"data": rows}, codes, start, end) if rows else "",
+        "source": "gotdx",
+        "gaps": gaps,
+        "minute_stats": stats,
+    }

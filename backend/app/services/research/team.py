@@ -77,6 +77,7 @@ def _refset(snapshot):
         and k
         in {
             "overview",
+            "intraday_minutes",
             "plan_checks",
             "origins",
             "feedback",
@@ -345,7 +346,11 @@ class Team:
             watch = self.read(client, "mx_get_self_selects")
             with stage("collection"):
                 self.budget.tool("gotdx_overview", {})
-                report = market_feed.watch_report(watch, datetime.now(SHANGHAI_TZ))
+                report = market_feed.watch_report(watch, datetime.now(SHANGHAI_TZ), analysis)
+            # Keep live-only evidence outside overview, which is reused by shadow runs.
+            intraday = report.pop("intraday_minutes", None)
+            if analysis and intraday:
+                self.snapshot["intraday_minutes"] = intraday
             self.snapshot["overview"] = report
             self.snapshot["watch"] = [q["symbol"] for q in report["quotes"]]
             if self.custom_team:
@@ -359,6 +364,10 @@ class Team:
                 + json.dumps(report, ensure_ascii=False, separators=(",", ":"))
                 + "\n"
             )
+            if analysis and intraday:
+                context += "gotdx 盘中分钟线 " + json.dumps(
+                    intraday, ensure_ascii=False, separators=(",", ":")
+                ) + "\n"
         if config.mx_breadth and (analysis or self.options.collaborate or self.custom_team):
             with stage("collection"):
                 info = breadth_feed.collect(

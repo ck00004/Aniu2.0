@@ -92,8 +92,100 @@ func TestDatesAndShareUnits(t *testing.T) {
 	if f.pages != 2 || d["unit"] != "shares" || len(d["rows"].([]any)) != 2 {
 		t.Fatal(d)
 	}
+	for _, row := range d["rows"].([]any) {
+		if row.(obj)["is_closed"] != true || row.(obj)["status"] != "closed" {
+			t.Fatal(row)
+		}
+	}
 	f.invalid = true
 	get(t, g, url, 502)
+}
+
+func TestMinuteReferenceAndTolerance(t *testing.T) {
+	at := time.Date(2026, 12, 24, 10, 14, 1, 0, shanghai)
+	ref, source := minuteReference(at.UTC(), 20261224, "10:13:59.000")
+	if source != "quote" || !ref.Equal(at.Add(-2*time.Second)) {
+		t.Fatal(ref, source)
+	}
+	for _, tc := range []struct {
+		day   uint32
+		clock string
+	}{
+		{20261223, "10:13:59"}, {20261224, "10:12:00"}, {20261224, "10:14:07"}, {20261224, "bad"},
+	} {
+		if r, s := minuteReference(at, tc.day, tc.clock); s != "gateway" || !r.Equal(at) {
+			t.Fatal(tc, r, s)
+		}
+	}
+	for _, sec := range []int{-60, 0, 1, 60, 61, 119, 120, 121} {
+		if withinMinuteWindow(at, at.Add(time.Duration(sec)*time.Second)) != (sec <= 120) {
+			t.Fatal(sec)
+		}
+	}
+	for _, hour := range []int{9, 12, 15} {
+		pause := time.Date(2026, 12, 24, hour, 29, 59, 0, shanghai)
+		if withinMinuteWindow(pause, pause.Add(time.Second)) {
+			t.Fatal(pause)
+		}
+	}
+}
+
+type currentSample struct{ *sample }
+
+func (f currentSample) GetServerHeartbeat() (*proto.HeartBeatReply, error) {
+	return &proto.HeartBeatReply{Date: dateNumber(time.Now().In(shanghai))}, nil
+}
+
+func (f currentSample) StockQuotesDetail(m []uint8, codes []string) ([]proto.SecurityQuote, error) {
+	var quotes []proto.SecurityQuote
+	for i, code := range codes {
+		quotes = append(quotes, proto.SecurityQuote{Market: m[i], Code: code, Price: 10, PreClose: 9, ServerTime: time.Now().In(shanghai).Format(time.TimeOnly)})
+	}
+	return quotes, nil
+}
+
+func (f currentSample) StockHistoryKLine(m uint8, c string, period uint16, start, end uint32, days int) ([]proto.HistoryKLineBar, error) {
+	if c == "600000" {
+		return nil, errors.New("minutes unavailable")
+	}
+	now := time.Now().In(shanghai).Truncate(time.Minute)
+	var rows []proto.HistoryKLineBar
+	for _, delta := range []int{-4, -3, -2, -1, 0, 1, 2, 3} {
+		ts := now.Add(time.Duration(delta) * time.Minute)
+		if dateNumber(ts) == start {
+			rows = append(rows, proto.HistoryKLineBar{DateTime: ts, Close: 10, Low: 9, High: 11, Vol: 100, Amount: 1000})
+		}
+	}
+	return rows, nil
+}
+
+func TestLiveMinuteBatchIsOptionalAndIndependent(t *testing.T) {
+	g := &gateway{currentSample{&sample{}}, "", make(chan struct{}, 4)}
+	url := "/v1/overview?symbols=600988,600000"
+	plain := get(t, g, url, 200)["items"].([]any)
+	if _, present := plain[0].(obj)["minutes"]; present {
+		t.Fatal("unexpected minute request")
+	}
+	live := get(t, g, url+"&minutes=1", 200)["items"].([]any)
+	if live[1].(obj)["minute_error"] != "unavailable" || live[1].(obj)["price"] != float64(10) {
+		t.Fatal(live[1])
+	}
+	doc := live[0].(obj)["minutes"].(obj)
+	rows := doc["rows"].([]any)
+	if doc["symbol"] != "600988" || len(rows) > 3 || len(rows) == 0 {
+		t.Fatal(doc)
+	}
+	ref, err := time.Parse(time.RFC3339, doc["as_of"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		b := row.(obj)
+		end, err := time.ParseInLocation(time.DateTime, b["time"].(string), shanghai)
+		if err != nil || b["is_closed"] != !end.After(ref) || end.Sub(ref) > 120*time.Second {
+			t.Fatal(b)
+		}
+	}
 }
 
 type disconnected struct{ *sample }

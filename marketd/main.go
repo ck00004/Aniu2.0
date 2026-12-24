@@ -192,21 +192,60 @@ func (g *gateway) overview(ctx context.Context, codes []string, auction bool) (o
 	return result, nil
 }
 func dateNumber(d time.Time) uint32 { n, _ := strconv.Atoi(d.Format("20060102")); return uint32(n) }
-func (g *gateway) minutes(ctx context.Context, code, from, to string) (obj, error) {
+
+const minuteTolerance = 120 * time.Second
+
+// Use a verified same-symbol snapshot taken BEFORE the K-line request. An HTTP
+// response received across a minute boundary cannot finalize an earlier sample.
+func minuteReference(now time.Time, day uint32, clock string) (time.Time, string) {
+	now = now.In(shanghai).Truncate(time.Second)
+	if day == dateNumber(now) {
+		at, err := time.ParseInLocation(time.DateTime, now.Format(time.DateOnly)+" "+clock, shanghai)
+		if err == nil && now.Sub(at) <= minuteTolerance && at.Sub(now) <= 5*time.Second {
+			return at, "quote"
+		}
+	}
+	return now, "gateway"
+}
+
+func withinMinuteWindow(at, end time.Time) bool {
+	if !end.After(at) {
+		return true
+	}
+	if end.Sub(at) > minuteTolerance || dateNumber(at) != dateNumber(end) {
+		return false
+	}
+	startHM, endHM := at.Hour()*100+at.Minute(), end.Hour()*100+end.Minute()
+	return (startHM >= 930 && endHM <= 1130) || (startHM >= 1300 && endHM <= 1500)
+}
+
+func (g *gateway) minutes(ctx context.Context, code, from, to string, snapshot obj) (obj, error) {
 	m, ok := market(code)
 	a, ea := time.ParseInLocation(time.DateOnly, from, shanghai)
 	b, eb := time.ParseInLocation(time.DateOnly, to, shanghai)
 	if !ok || ea != nil || eb != nil || a.After(b) || b.After(time.Now()) || b.Sub(a) > 7*24*time.Hour {
 		return nil, errors.New("range")
 	}
+	if snapshot == nil && dateNumber(b) == dateNumber(time.Now().In(shanghai)) {
+		// A quote outage must not prevent independent historical reads.
+		if overview, err := g.overview(ctx, []string{code}, false); err == nil {
+			snapshot = overview["items"].([]obj)[0]
+			snapshot["server_day"] = overview["server_day"]
+		}
+	}
+	day, _ := snapshot["server_day"].(uint32)
+	clock, _ := snapshot["clock"].(string)
+	asOf, source := minuteReference(time.Now(), day, clock)
 	// Split on calendar days as well as the protocol's 1000-record limit.
 	var data []obj
+	var previous time.Time
+	quarantined := 0
 	for cursor := a; !cursor.After(b); {
 		end := cursor.AddDate(0, 0, 3)
 		if end.After(b) {
 			end = b
 		}
-		if !g.acquire(ctx) {
+		if ctx.Err() != nil || !g.acquire(ctx) {
 			return nil, ctx.Err()
 		}
 		rows, err := g.client.StockHistoryKLine(m, code, types.KLINE_TYPE_1MIN, dateNumber(cursor), dateNumber(end), 0)
@@ -228,14 +267,68 @@ func (g *gateway) minutes(ctx context.Context, code, from, to string) (obj, erro
 			if day < dateNumber(cursor) || day > dateNumber(end) || !price(r.Close) || r.DateTime.Second() != 0 {
 				return nil, errors.New("invalid bar")
 			}
-			data = append(data, obj{"time": r.DateTime.Format(time.DateTime), "price": math.Round(r.Close*10000) / 10000, "volume": r.Vol, "amount": r.Amount})
+			// gotdx provides exchange wall time. Keep the same label on the wire.
+			label := r.DateTime.Format(time.DateTime)
+			endTime, err := time.ParseInLocation(time.DateTime, label, shanghai)
+			if err != nil || !endTime.After(previous) {
+				return nil, errors.New("invalid bar")
+			}
+			previous = endTime
+			if !withinMinuteWindow(asOf, endTime) {
+				quarantined++
+				continue
+			}
+			closed, state := !endTime.After(asOf), "closed"
+			if !closed {
+				state = "forming"
+			}
+			data = append(data, obj{
+				"time": label, "price": math.Round(r.Close*10000) / 10000,
+				"volume": r.Vol, "amount": r.Amount, "is_closed": closed, "status": state,
+			})
 		}
 		cursor = end.AddDate(0, 0, 1)
+	}
+	if len(data) == 0 && quarantined != 0 {
+		return nil, errors.New("invalid bar")
 	}
 	if len(data) == 0 {
 		return nil, errors.New("no bars")
 	}
-	return obj{"symbol": code, "period": "1m", "adjust": "none", "unit": "shares", "rows": data}, nil
+	return obj{"symbol": code, "period": "1m", "adjust": "none", "unit": "shares",
+		"as_of": asOf.Format(time.RFC3339), "clock_source": source, "quarantined": quarantined, "rows": data}, nil
+}
+
+// Optional live context reuses verified batch quotes and the existing four slots.
+// A failed minute request is independent of quote coverage.
+func (g *gateway) attachMinutes(ctx context.Context, overview obj) {
+	now := time.Now().In(shanghai)
+	day, ok := overview["server_day"].(uint32)
+	if !ok || day != dateNumber(now) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	defer cancel()
+	date := now.Format(time.DateOnly)
+	var wg sync.WaitGroup
+	for _, item := range overview["items"].([]obj) {
+		if item["price"] == nil {
+			continue
+		}
+		wg.Go(func() {
+			ref := obj{"server_day": day, "clock": item["clock"]}
+			doc, err := g.minutes(ctx, item["symbol"].(string), date, date, ref)
+			if err != nil {
+				item["minute_error"] = "unavailable"
+				return
+			}
+			rows := doc["rows"].([]obj)
+			// At most two unclosed bars plus the latest closed bar.
+			doc["rows"] = rows[max(0, len(rows)-3):]
+			item["minutes"] = doc
+		})
+	}
+	wg.Wait()
 }
 
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -293,8 +386,11 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case "/v1/overview":
 		result, err = g.overview(ctx, strings.Split(q.Get("symbols"), ","), q.Get("auction") == "1")
+		if err == nil && q.Get("minutes") == "1" {
+			g.attachMinutes(ctx, result)
+		}
 	case "/v1/minutes":
-		result, err = g.minutes(ctx, q.Get("symbol"), q.Get("start"), q.Get("end"))
+		result, err = g.minutes(ctx, q.Get("symbol"), q.Get("start"), q.Get("end"), nil)
 	default:
 		http.NotFound(w, r)
 		return

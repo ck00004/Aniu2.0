@@ -27,6 +27,7 @@ LABELS = frozenset(
         "时间",
         "收盘价",
         "成交价",
+        "is_closed",
         "分钟成交量(股)",
         "分钟成交量（股）",
         "分钟成交量(手)",
@@ -77,6 +78,9 @@ def table_rows(response):
                 if isinstance(values[i], (int, str, float))
                 and not isinstance(values[i], bool)
             }
+            if "is_closed" in columns:
+                # Preserve negative/unknown flags across the column-to-row adapter.
+                row["is_closed"] = columns["is_closed"][i] is True
             if not row:
                 continue
             dim = str(label).strip()

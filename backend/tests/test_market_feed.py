@@ -1,6 +1,6 @@
 """All network traffic in these tests uses MockTransport. No remote orders."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 import httpx
@@ -394,3 +394,278 @@ def test_probe_checks_heartbeat_and_minute_records_independently():
     assert result["gateway"] and result["heartbeat"] and result["same_day"]
     assert not result["quote"] and "候选节点" in result["quote_issues"][0]
     assert not result["minutes"] and "时间" in result["error"]
+
+
+def minute_fixture(monkeypatch, clock, bars, code="600988", delay=0, quote_clock=None):
+    received = datetime.fromisoformat("2026-12-24T" + clock).replace(tzinfo=SHANGHAI_TZ)
+    local = received + timedelta(seconds=delay)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return local.astimezone(tz)
+
+    monkeypatch.setattr(feed, "datetime", Clock)
+
+    def respond(route, params):
+        doc = {
+            "symbol": code,
+            "unit": "shares",
+            "period": "1m",
+            "adjust": "none",
+            "rows": bars,
+        }
+        if quote_clock:
+            doc.update(
+                as_of="2026-12-24T" + quote_clock + "+08:00", clock_source="quote"
+            )
+        if route == "/health":
+            body = {"service": "aniu-marketd", "version": 1}
+        elif route == "/v1/heartbeat":
+            body = {"server_day": 20261224}
+        elif route == "/v1/overview":
+            item = dict(quote(code), clock=quote_clock or clock)
+            if params.get("minutes") == "1":
+                item["minutes"] = {**doc, "rows": bars[-3:]}
+            body = {"server_day": 20261224, "items": [item]}
+        elif route == "/v1/indices":
+            body = {"server_day": 20261224, "indices": {}}
+        else:
+            assert route == "/v1/minutes" and params["symbol"] == code
+            body = doc
+        return httpx.Response(
+            200, json=dict(source="gotdx", received_at=received.isoformat(), **body)
+        )
+
+    return client(respond), local
+
+
+def minute_row(clock, **overrides):
+    return {
+        "time": "2026-12-24 " + clock,
+        "price": 34.27,
+        "volume": 100400,
+        **overrides,
+    }
+
+
+@pytest.mark.parametrize("code,clock", [("600988", "10:13:35"), ("600000", "10:13:36")])
+def test_identical_clocks_skip_only_the_open_bar(monkeypatch, code, clock):
+    # Synthetic interiors, with the session boundaries and sizes from the two captures.
+    bars = []
+    for day in (21, 22, 23, 24):
+        for i in range(44 if day == 24 else 240):
+            start = (
+                datetime(2026, 12, day, 9, 30)
+                if i < 120
+                else datetime(2026, 12, day, 13)
+            )
+            end = start + timedelta(minutes=i % 120 + 1)
+            bars.append({"time": end.isoformat(sep=" "), "price": 10.0, "volume": 100})
+    assert len(bars) == 764
+    c, now = minute_fixture(monkeypatch, clock, bars, code)
+    with c:
+        audit = probe(c, code, now)
+        assert audit["minutes"], audit
+        assert audit["minute_stats"]["received"] == 764
+        assert audit["minute_stats"]["accepted"] == 763
+        assert audit["minute_stats"]["forming"] == 1
+        assert audit["ai_minutes"]["rows"][-1]["is_closed"] is False
+        assert audit["backtest_excludes_forming"] is True
+        assert audit["minute_stats"]["skipped_unclosed"] == "2026-12-24 10:14:00"
+        assert audit["gaps"] == [f"{code} 2026-12-24 · 43 条"]
+        del bars[:-44]
+        data = feed.load_minutes(c, [code], now.date(), now.date())
+    lines = data["csv_text"].splitlines()
+    assert len(lines) == 44  # Header and 43 closed bars.
+    assert lines[-1].split(",")[1] == "2026-12-24 10:13:00"
+    assert "10:14:00" not in data["csv_text"]
+
+
+@pytest.mark.parametrize(
+    "clock,tail,delay,skipped",
+    [
+        ("10:13:59", "10:14:00", 2, True),
+        ("10:14:01", "10:14:00", -2, False),
+        ("10:14:00", "10:14:00", 0, False),
+        ("11:29:55", "11:30:00", 0, True),
+        ("11:30:00", "11:30:00", 0, False),
+        ("13:00:00", "13:01:00", 0, True),
+        ("14:59:59", "15:00:00", 0, True),
+        ("15:00:00", "15:00:00", 0, False),
+    ],
+)
+def test_minute_end_and_transport_delay(monkeypatch, clock, tail, delay, skipped):
+    bars = [minute_row("10:13:00"), minute_row(tail)]
+    c, now = minute_fixture(monkeypatch, clock, bars, delay=delay)
+    with c:
+        data = feed.load_minutes(c, ["600988"], now.date(), now.date())
+    assert (tail not in data["csv_text"]) == skipped
+
+
+@pytest.mark.parametrize(
+    "clock,tail",
+    [
+        ("10:13:35", [minute_row("10:14:00", is_closed="false")]),
+        ("10:13:35", [minute_row("10:14:00"), minute_row("10:12:00")]),
+        ("10:13:35", [minute_row("10:14:00")] * 2),
+        ("10:13:35", [minute_row("10:14:00", price=0)]),
+        ("10:13:35", [minute_row("10:14:00", volume=-1)]),
+        ("10:13:35", [minute_row("10:14:00", volume=True)]),
+    ],
+)
+def test_open_bar_exception_is_narrow(monkeypatch, clock, tail):
+    c, now = minute_fixture(monkeypatch, clock, [minute_row("10:13:00"), *tail])
+    with c, pytest.raises(feed.FeedError):
+        feed.load_minutes(c, ["600988"], now.date(), now.date())
+
+
+def test_no_closed_bar_is_live_only(monkeypatch):
+    c, now = minute_fixture(monkeypatch, "09:30:22", [minute_row("09:31:00")])
+    with c:
+        report = probe(c, "600988", now)
+        assert report["minutes"] and not report["has_closed_minutes"]
+        assert report["ai_minutes"]["rows"][-1]["is_closed"] is False
+        with pytest.raises(feed.FeedError, match="未收盘"):
+            feed.load_minutes(c, ["600988"], now.date(), now.date())
+
+
+def test_stale_response_still_fails_before_minute_filter(monkeypatch):
+    bars = [minute_row("10:13:00"), minute_row("10:14:00")]
+    c, now = minute_fixture(monkeypatch, "10:13:35", bars, delay=61)
+    with c, pytest.raises(feed.FeedError, match="时钟不同步"):
+        feed.load_minutes(c, ["600988"], now.date(), now.date())
+
+
+@pytest.mark.parametrize(
+    "clock,end,quarantined",
+    [
+        ("10:13:01", "10:15:00", 0),
+        ("10:13:00", "10:15:00", 0),
+        ("10:12:59", "10:15:00", 1),
+        ("12:59:59", "13:00:00", 1),
+    ],
+)
+def test_120_second_boundary_does_not_expand_replay(
+    monkeypatch, clock, end, quarantined
+):
+    bars = [minute_row("10:12:00"), minute_row(end, is_closed=True)]
+    c, now = minute_fixture(monkeypatch, clock, bars)
+    with c:
+        data = feed.load_minutes(c, ["600988"], now.date(), now.date(), audit=True)
+    counts = data["minute_stats"]["600988"]
+    assert counts["quarantined"] == quarantined
+    assert counts["forming"] == 1 - quarantined
+    assert counts["accepted"] == 1 and end not in data["csv_text"]
+    if not quarantined:
+        assert counts["latest"]["is_closed"] is False
+        assert "time_warning" in counts["latest"]
+
+
+def test_quote_clock_controls_closure_even_across_delivery_boundary(monkeypatch):
+    bars = [
+        minute_row("10:13:00", is_closed=True),
+        minute_row("10:14:00", is_closed=False),
+        minute_row("10:15:00", is_closed=False),
+    ]
+    c, now = minute_fixture(monkeypatch, "10:14:01", bars, quote_clock="10:13:59")
+    with c:
+        report = probe(c, "600988", now)
+        data = feed.load_minutes(c, ["600988"], now.date(), now.date())
+    assert [b["is_closed"] for b in report["ai_minutes"]["rows"]] == [
+        True,
+        False,
+        False,
+    ]
+    assert report["minute_stats"]["clock_source"] == "quote"
+    assert report["minute_stats"]["forming"] == 2
+    assert "10:14:00" not in data["csv_text"] and "10:15:00" not in data["csv_text"]
+
+
+def test_backend_clock_behind_does_not_reject_entire_batch(monkeypatch):
+    bars = [
+        minute_row("10:14:00", is_closed=True),
+        minute_row("10:15:00", is_closed=False),
+    ]
+    c, now = minute_fixture(
+        monkeypatch, "10:14:01", bars, delay=-2, quote_clock="10:14:01"
+    )
+    with c:
+        result = probe(c, "600988", now)
+    assert result["minutes"] and result["minute_stats"]["accepted"] == 1
+    assert result["minute_stats"]["forming"] == 1
+
+
+def test_forming_flag_never_promoted_on_later_read(monkeypatch):
+    bars = [minute_row("10:12:00"), minute_row("10:13:00", is_closed=False)]
+    c, now = minute_fixture(monkeypatch, "10:13:35", bars)
+    with c:
+        data = feed.load_minutes(c, ["600988"], now.date(), now.date())
+    assert "10:13:00" not in data["csv_text"]
+
+
+def test_live_only_context_reaches_analysis_but_not_shadow_or_trade(monkeypatch):
+    from app.services.research import team, variants
+
+    cfg = SimpleNamespace(gotdx_url="http://test.invalid", mx_breadth=False)
+    monkeypatch.setattr(team, "get_settings", lambda: cfg)
+    for mode in ("analysis", "trade"):
+        bars = [minute_row("10:14:00", is_closed=False, amount=3441308)]
+        c, _ = minute_fixture(monkeypatch, "10:13:35", bars, quote_clock="10:13:33")
+        monkeypatch.setattr(team, "datetime", feed.datetime)
+        monkeypatch.setattr(feed, "gateway", lambda client=c: client)
+        settings = SimpleNamespace(
+            run_type=mode, prompt_templates={"agent_stocks_guidance": "test"}
+        )
+        obj = Team(1, settings, Mock(), None)
+        obj.read = Mock(return_value={"total": 1, "codes": ["600988"]})
+        context = obj.collect(None, {})
+        assert obj.snapshot["overview"]["complete"]
+        if mode == "analysis":
+            assert '"is_closed":false' in context and "只供盘中分析" in context
+            live = obj.snapshot["intraday_minutes"]["by_symbol"]["600988"]
+            assert live["rows"][0]["amount"] == 3441308
+            assert live["rows"][0]["status"] == "forming"
+        else:
+            assert "intraday_minutes" not in obj.snapshot and "is_closed" not in context
+        frozen = {k: v for k, v in obj.snapshot.items() if k in variants.FROZEN}
+        assert "intraday_minutes" not in frozen and "is_closed" not in str(frozen)
+
+
+def test_no_bad_minute_fallback_to_ai(monkeypatch):
+    bars = [minute_row("10:14:00", is_closed=False, price=-1)]
+    c, now = minute_fixture(monkeypatch, "10:13:35", bars, quote_clock="10:13:33")
+    with c:
+        r = feed.overview(c, ["600988"], now, minutes=True)
+    assert r["complete"] and r["intraday_minutes"]["missing"] == ["600988"]
+    assert not r["intraday_minutes"]["by_symbol"]
+
+
+def test_simulator_and_extractor_block_explicitly_unclosed_inputs():
+    from app.services.research.history import extract
+    from app.services.research.simulator import parse
+
+    header = "symbol,time,price,volume,is_closed\n"
+    line = "600988,2026-01-05 10:14:00,34.27,100400,"
+    for flag in ("false", "0", "", "unknown"):
+        with pytest.raises(ValueError, match="未确认收盘"):
+            parse(Experiment(csv_text=header + line + flag))
+    assert len(parse(Experiment(csv_text=header + line + "true"))) == 1
+    rows = [
+        dict(minute_row("10:13:00"), symbol="600988", is_closed=True),
+        dict(minute_row("10:14:00"), symbol="600988", is_closed=False),
+    ]
+    day = datetime(2026, 12, 24).date()
+    csv = extract({"data": rows}, ["600988"], day, day)
+    assert "10:13:00" in csv and "10:14:00" not in csv
+    table = {
+        "headName": [r["time"] for r in rows],
+        "收盘价": [34.2, 34.3],
+        "成交量(股)": [100, 200],
+        "is_closed": [True, False],
+    }
+    dto = {"table": table, "code": "600988", "nameMap": {}}
+    payload = {"data": {"data": {"searchDataResultDTO": {"dataTableDTOList": [dto]}}}}
+    assert extract(payload, ["600988"], day, day).splitlines()[1:] == [
+        "600988,2026-12-24 10:13:00,34.2,100"
+    ]

@@ -30,16 +30,17 @@ def parse(req):
     keys = set(src.fieldnames or [])
     if (
         not required <= keys
-        or keys - required - {"benchmark", "locked"}
+        or keys - required - {"benchmark", "locked", "is_closed"}
         or len(keys) != len(src.fieldnames)
     ):
-        raise ValueError("需要 symbol,time,price,volume，可选 benchmark,locked")
+        raise ValueError("需要 symbol,time,price,volume，可选 benchmark,locked,is_closed")
     result = []
     seen = set()
     days = set(req.sessions)
     calendars = trading_calendar_service._load_calendar().get("months", {})
     for day in days:
         datetime.strptime(day, "%Y-%m-%d")
+    cutoff = datetime.now(SHANGHAI_TZ)
     for i, r in enumerate(src, 2):
         if i > 50001 or None in r or None in r.values():
             raise ValueError("行数超限或列数错误")
@@ -47,6 +48,8 @@ def parse(req):
         stamp = datetime.strptime(r["time"].strip(), "%Y-%m-%d %H:%M:%S").replace(
             tzinfo=SHANGHAI_TZ
         )
+        if stamp > cutoff or r.get("is_closed", "true").strip().lower() not in ("1", "true"):
+            raise ValueError(f"第 {i} 行未确认收盘，不能用于回测")
         day = stamp.date().isoformat()
         month = calendars.get(day[:7])
         hm = stamp.strftime("%H:%M:%S")
