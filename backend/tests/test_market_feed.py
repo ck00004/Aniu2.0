@@ -453,37 +453,120 @@ def minute_row(clock, **overrides):
     }
 
 
-@pytest.mark.parametrize("code,clock", [("600988", "10:13:35"), ("600000", "10:13:36")])
-def test_identical_clocks_skip_only_the_open_bar(monkeypatch, code, clock):
-    # Synthetic interiors, with the session boundaries and sizes from the two captures.
-    bars = []
-    for day in (21, 22, 23, 24):
-        for i in range(44 if day == 24 else 240):
-            start = (
-                datetime(2026, 12, day, 9, 30)
-                if i < 120
-                else datetime(2026, 12, day, 13)
-            )
-            end = start + timedelta(minutes=i % 120 + 1)
-            bars.append({"time": end.isoformat(sep=" "), "price": 10.0, "volume": 100})
-    assert len(bars) == 764
-    c, now = minute_fixture(monkeypatch, clock, bars, code)
+def session_rows(day, count=240):
+    rows = []
+    for i in range(count):
+        start = (
+            datetime(2026, 12, day, 9, 30) if i < 120 else datetime(2026, 12, day, 13)
+        )
+        end = start + timedelta(minutes=i % 120 + 1)
+        rows.append({"time": end.isoformat(sep=" "), "price": 10.0, "volume": 100})
+    return rows
+
+
+@pytest.mark.parametrize(
+    "code,received,quote_clock,closed,tail",
+    [
+        ("600988", "10:13:35", None, 43, "10:14:00"),
+        ("600000", "10:13:36", None, 43, "10:14:00"),
+        ("600988", "14:29:41", "14:29:39", 209, "14:30:00"),
+        ("600000", "14:29:43", "14:29:41", 209, "14:30:00"),
+    ],
+)
+def test_identical_clocks_skip_only_the_open_bar(
+    monkeypatch, code, received, quote_clock, closed, tail
+):
+    # Reconstruct the two captures, including three full days and a forming bar.
+    bars = [row for day in (21, 22, 23) for row in session_rows(day)]
+    bars.extend(session_rows(24, closed + 1))
+    if quote_clock:
+        for row in bars:
+            row["is_closed"] = row is not bars[-1]
+    c, now = minute_fixture(monkeypatch, received, bars, code, quote_clock=quote_clock)
     with c:
         audit = probe(c, code, now)
         assert audit["minutes"], audit
-        assert audit["minute_stats"]["received"] == 764
-        assert audit["minute_stats"]["accepted"] == 763
-        assert audit["minute_stats"]["forming"] == 1
+        stats = audit["minute_stats"]
+        assert stats["received"] == 720 + closed + 1
+        assert stats["accepted"] == 720 + closed
+        assert stats["forming"] == 1
         assert audit["ai_minutes"]["rows"][-1]["is_closed"] is False
         assert audit["backtest_excludes_forming"] is True
-        assert audit["minute_stats"]["skipped_unclosed"] == "2026-12-24 10:14:00"
-        assert audit["gaps"] == [f"{code} 2026-12-24 · 43 条"]
-        del bars[:-44]
+        assert stats["skipped_unclosed"] == "2026-12-24 " + tail
+        assert audit["gaps"] == []
+        assert stats["coverage"]["2026-12-24"] == dict(
+            closed=closed, expected=closed, missing=0
+        )
+        del bars[:720]
         data = feed.load_minutes(c, [code], now.date(), now.date())
     lines = data["csv_text"].splitlines()
-    assert len(lines) == 44  # Header and 43 closed bars.
-    assert lines[-1].split(",")[1] == "2026-12-24 10:13:00"
-    assert "10:14:00" not in data["csv_text"]
+    assert not data["gaps"] and len(lines) == closed + 1
+    assert lines[-1].split(",")[1] == bars[-2]["time"]
+    assert tail not in data["csv_text"]
+
+
+@pytest.mark.parametrize(
+    "quote_clock,received,expected",
+    [
+        ("09:25:00", "09:25:00", 0),
+        ("09:30:59", "09:31:01", 0),
+        ("09:31:00", "09:31:00", 1),
+        ("11:29:59", "11:30:01", 119),
+        ("11:30:00", "11:30:00", 120),
+        ("12:15:00", "12:15:00", 120),
+        ("13:00:59", "13:01:01", 120),
+        ("13:01:00", "13:01:00", 121),
+        ("14:59:59", "15:00:01", 239),
+        ("15:00:00", "15:00:00", 240),
+        ("15:10:00", "15:10:00", 240),
+    ],
+)
+def test_gap_cutoffs_use_snapshot_not_delivery(
+    monkeypatch, quote_clock, received, expected
+):
+    bars = [
+        dict(row, is_closed=True)
+        for row in session_rows(23) + session_rows(24, expected)
+    ]
+    c, now = minute_fixture(monkeypatch, received, bars, quote_clock=quote_clock)
+    start = now.date() - timedelta(days=1)
+    with c:
+        data = feed.load_minutes(c, ["600988"], start, now.date())
+        assert not data["gaps"]
+        coverage = data["minute_stats"]["600988"]["coverage"]
+        assert coverage["2026-12-23"]["expected"] == 240
+        assert coverage["2026-12-24"] == dict(
+            closed=expected, expected=expected, missing=0
+        )
+        if expected:
+            bars.pop()
+            data = feed.load_minutes(c, ["600988"], start, now.date())
+            assert data["gaps"] == [
+                f"600988 2026-12-24 · {expected - 1}/{expected} 条，缺 1 条"
+            ]
+
+
+def test_real_gap_survives_opening_prints_and_forming_bar(monkeypatch):
+    bars = session_rows(24, 210)
+    del bars[30]
+    bars.extend([minute_row("09:30:00"), minute_row("13:00:00")])
+    bars.sort(key=lambda row: row["time"])
+    c, now = minute_fixture(monkeypatch, "14:29:39", bars)
+    with c:
+        data = feed.load_minutes(c, ["600988"], now.date(), now.date())
+    assert data["gaps"] == ["600988 2026-12-24 · 208/209 条，缺 1 条"]
+    assert "14:30:00" not in data["csv_text"]
+
+
+def test_gap_check_includes_absent_trading_days_and_ignores_weekend(monkeypatch):
+    bars = session_rows(21) + session_rows(23)
+    c, now = minute_fixture(monkeypatch, "12:30:00", bars)
+    with c:
+        report = probe(c, "600988", now)
+    assert report["gaps"] == [
+        "600988 2026-12-22 · 0/240 条，缺 240 条",
+        "600988 2026-12-24 · 0/120 条，缺 120 条",
+    ]
 
 
 @pytest.mark.parametrize(

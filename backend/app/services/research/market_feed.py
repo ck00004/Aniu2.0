@@ -14,6 +14,13 @@ from .history import extract, query_spec
 
 VALID = re.compile(r"(?:60|68|00|30|92|43|83|87|88)[0-9]{4}")
 MINUTE_TOLERANCE = 120
+# One-minute bars carry end labels. The opening prints at 09:30 and 13:00
+# cannot make up for a missing minute in either session.
+MINUTE_ENDS = frozenset(
+    f"{minute // 60:02d}:{minute % 60:02d}"
+    for opening in (9 * 60 + 30, 13 * 60)
+    for minute in range(opening + 1, opening + 121)
+)
 MINUTE_PATHS = ("history", "security_bars", "history+security_bars")
 GATEWAY_FAILURES = {
     "upstream_connect_failed": "TDX 上游候选节点均未建立可用连接",
@@ -501,6 +508,33 @@ def _live_sample(quote, received):
         return None
 
 
+def _minute_coverage(closed, start, end, ref):
+    """Check end labels due at this symbol's Shanghai snapshot, including missing days."""
+    observed = {}
+    for bar in closed:
+        day, clock = bar["time"].split()
+        observed.setdefault(day, set()).add(clock[:5])
+
+    today = ref.date()
+    cutoff = ref.strftime("%H:%M")
+    coverage = {}
+    for i in range((min(end, today) - start).days + 1):
+        date = start + timedelta(days=i)
+        day = date.isoformat()
+        if not _session(day):
+            continue
+        due = MINUTE_ENDS
+        if date == today:
+            due = {label for label in MINUTE_ENDS if label <= cutoff}
+        found = len(due.intersection(observed.get(day, ())))
+        coverage[day] = {
+            "closed": found,
+            "expected": len(due),
+            "missing": len(due) - found,
+        }
+    return coverage
+
+
 def load_minutes(client, codes, start, end, *, audit=False):
     """Build a closed-only replay. Diagnostics may also inspect live rows."""
     rows = []
@@ -524,12 +558,14 @@ def load_minutes(client, codes, start, end, *, audit=False):
         if not closed and not audit:
             raise FeedError(f"{code} 仅有未收盘分钟线，不能回测")
         rows.extend(closed)
+        coverage = _minute_coverage(closed, start, end, ref)
         stats[code] = {
             "received_at": doc["received_at"],
             "as_of": ref.isoformat(),
             "clock_source": source,
             "received": len(bars) + excluded,
             "accepted": len(closed),
+            "coverage": coverage,
             "forming": len(forming),
             "quarantined": excluded,
             "skipped_unclosed": forming[-1]["time"] if forming else None,
@@ -539,14 +575,11 @@ def load_minutes(client, codes, start, end, *, audit=False):
             stats[code]["latest"] = bars[-1]
             stats[code]["last_closed"] = closed[-1]["time"] if closed else None
             stats[code]["forming_times"] = [bar["time"] for bar in forming]
-        counts = {}
-        for bar in closed:
-            day = bar["time"][:10]
-            counts[day] = counts.get(day, 0) + 1
-        for i in range((end - start).days + 1):
-            day = (start + timedelta(days=i)).isoformat()
-            if _session(day) and counts.get(day, 0) < 240:
-                gaps.append(f"{code} {day} · {counts.get(day, 0)} 条")
+        for day, count in coverage.items():
+            if count["missing"]:
+                gaps.append(
+                    f"{code} {day} · {count['closed']}/{count['expected']} 条，缺 {count['missing']} 条"
+                )
     return {
         "csv_text": extract({"data": rows}, codes, start, end) if rows else "",
         "source": "gotdx",

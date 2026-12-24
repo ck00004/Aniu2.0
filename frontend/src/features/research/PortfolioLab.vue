@@ -19,7 +19,10 @@
     </div>
     <p>查询只向所选数据源发送本轮最多 12 个代码及日期区间。gotdx 使用未复权 1 分钟线，妙想查询可能仅返回日线。开始回测时将行情提交至当前 Aniu 后端，只保存参数、文件摘要和结果。</p>
     <p v-if="source" class="rd-tag">{{source}} · {{csvText.trim().split('\n').length-1}} 行</p>
-    <details v-if="gaps.length" class="rd-warn"><summary>{{gaps.length}} 个标的交易日不足 240 条，可能停牌、尚未收盘或存在缺口</summary><p>{{gaps.join('　')}}</p></details>
+    <details v-if="gaps.length" class="rd-warn"><summary>已收盘分钟线有 {{gaps.length}} 处缺口，按标的和交易日列出</summary>
+      <p>盘中只核对截至行情快照时间应收盘的分钟线，午休不计入。收盘后按全天 240 条核对。</p>
+      <ul><li v-for="gap in gaps" :key="gap">{{gap}}</li></ul>
+    </details>
     <label v-if="gaps.length" class="rd-check"><input type="checkbox" v-model="acceptGaps">已核对缺口，按可见行情估算</label>
     <div class="rd-inputs"><label v-for="x in inputs" :key="x.key">{{x.name}}
       <input type="number" v-model.number="cfg[x.key]" required :min="x.min" :max="x.max" :step="x.step" /></label></div>
