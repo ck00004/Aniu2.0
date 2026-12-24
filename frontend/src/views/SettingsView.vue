@@ -357,6 +357,18 @@ const {
 const skillArchiveInputRef = ref<HTMLInputElement | null>(null)
 const promptSections: PromptSection[] = [
   {
+    key: 'research-roles',
+    title: '研究与复核角色',
+    description: '以下指令补充内置角色要求，不能开放工具权限。使用任一角色补充指令时，写计划将校验 gotdx 自选覆盖，交易计划另核验逐标的记忆与原有委托上限。',
+    items: [
+      { key: 'agent_market_guidance', label: '市场环境', description: '只读市场与资讯快照。', rows: 6 },
+      { key: 'agent_stocks_guidance', label: '个股研究', description: '比较入选标的，说明触发与失效条件。', rows: 6 },
+      { key: 'agent_holdings_guidance', label: '持仓复核', description: '复查原假设、可卖量与风险。', rows: 6 },
+      { key: 'agent_review_guidance', label: '反方审查', description: '逐项审查同一版本的完整计划。', rows: 6 },
+      { key: 'agent_shadow_guidance', label: '影子研究', description: '同时用于手动、批量和自动对照。', rows: 6 },
+    ],
+  },
+  {
     key: 'manual-run',
     title: '手动运行提示词',
     description: '用于手动触发分析或交易任务时的默认提示词。',

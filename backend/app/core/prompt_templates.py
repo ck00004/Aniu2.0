@@ -25,6 +25,11 @@ DREAM_INSTRUCTION_PROMPT = (
 )
 
 DEFAULT_PROMPT_TEMPLATES: dict[str, str] = {
+    "agent_market_guidance": "",
+    "agent_stocks_guidance": "",
+    "agent_holdings_guidance": "",
+    "agent_review_guidance": "",
+    "agent_shadow_guidance": "",
     "manual_analysis_task_prompt": MANUAL_ANALYSIS_TASK_PROMPT,
     "manual_trade_task_prompt": MANUAL_TRADE_TASK_PROMPT,
     "analysis_self_select_guidance": """[分析执行要求]

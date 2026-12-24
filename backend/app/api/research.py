@@ -217,6 +217,7 @@ def shadow(run_id: int, payload: ShadowRequest, db: Session = Depends(get_db)):
                 "llm_api_key",
                 "llm_thinking_enabled",
                 "llm_reasoning_effort",
+                "prompt_templates",
             )
         }
     )
@@ -317,6 +318,7 @@ def compare_models(run_id: int, db: Session = Depends(get_db)):
                 "llm_model",
                 "llm_thinking_enabled",
                 "llm_reasoning_effort",
+                "prompt_templates",
             )
         }
     )

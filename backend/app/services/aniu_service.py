@@ -1480,6 +1480,8 @@ class AniuService:
                 "llm_api_key": settings.llm_api_key,
                 "llm_model": settings.llm_model,
                 "research": options_for(db).model_dump(),
+                "max_actions": getattr(settings, "max_actions", 0),
+                "trade_enabled": getattr(settings, "trade_enabled", False),
                 "llm_thinking_enabled": getattr(settings, "llm_thinking_enabled", False),
                 "llm_reasoning_effort": getattr(settings, "llm_reasoning_effort", None),
                 "run_type": schedule.run_type if schedule else manual_resolved_run_type,
