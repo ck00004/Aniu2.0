@@ -9,7 +9,7 @@ mx 技能的规范形状 {ok, tool_name, summary, result} 统一投影所有工�
 修复：规范形状照旧精简；非规范形状原样透传。本文件锁定该行为。
 """
 
-from datetime import date
+from datetime import date, datetime
 import json
 from pathlib import Path
 import sys
@@ -25,7 +25,7 @@ from app.db import database as database_module
 from app.db.database import init_db, session_scope
 from app.db.models import StrategyRun
 from app.main import create_app
-from app.services.aniu_service import aniu_service, now_utc
+from app.services.aniu_service import aniu_service
 from app.services.llm_service import LLMService, _slim_tool_result
 from app.services.memory_dream_service import build_dream_tool_executor
 from app.services.memory_service import memory_service
@@ -148,8 +148,9 @@ def test_agent_loop_delivers_dream_report_to_model(monkeypatch, tmp_path) -> Non
     """回归回归场景：模型调用 dream_read_reports 后，下一轮请求里的
     tool 消息必须包含当日运行的结论与交易，而不是 result: null。"""
     with create_test_client(monkeypatch, tmp_path):
-        target = now_utc().date()
-        now = now_utc().replace(tzinfo=None)
+        # A UTC timestamp whose Shanghai business date differs from its UTC date.
+        target = date(2026, 12, 27)
+        now = datetime(2026, 12, 26, 16, 1, 17)
         with session_scope() as db:
             db.add(
                 StrategyRun(

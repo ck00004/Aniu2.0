@@ -3,7 +3,7 @@
 覆盖：长期记忆系统、上下文预算与溢出恢复、SSE 断线续传、每日运行报告。
 """
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sys
 
@@ -18,7 +18,7 @@ from app.db import database as database_module
 from app.db.database import init_db, session_scope
 from app.db.models import MemoryActivity, MemoryItem, StrategyRun, TradeOrder
 from app.main import create_app
-from app.services.aniu_service import aniu_service, now_utc
+from app.services.aniu_service import aniu_service
 from app.services.context_compaction import (
     compact_messages_for_overflow,
     trim_messages_to_budget,
@@ -519,7 +519,11 @@ def test_daily_report_aggregates_runs_and_trades(monkeypatch, tmp_path) -> None:
     database_module._session_local = None
     init_db()
 
-    now = now_utc().replace(tzinfo=None)
+    # Freeze the default report clock at 00:31 Shanghai. The trade 30 minutes
+    # earlier is on the same Shanghai day, even when pytest runs at midnight.
+    clock = datetime(2026, 12, 26, 16, 31, tzinfo=timezone.utc)
+    monkeypatch.setattr("app.services.aniu_service.now_utc", lambda: clock)
+    now = clock.replace(tzinfo=None)
     with session_scope() as db:
         run = StrategyRun(
             status="completed",
@@ -553,6 +557,7 @@ def test_daily_report_aggregates_runs_and_trades(monkeypatch, tmp_path) -> None:
         db.commit()
 
         report = daily_report_service.build_daily_report(db)
+        assert report["date"] == "2026-12-27"
         assert report["run_count"] == 1
         assert report["completed_count"] == 1
         assert report["trade_count"] == 1

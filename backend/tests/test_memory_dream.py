@@ -140,7 +140,8 @@ def test_dream_executor_rejects_trading_tools(monkeypatch, tmp_path) -> None:
 
 def test_dream_executor_reads_reports_and_memories(monkeypatch, tmp_path) -> None:
     with create_test_client(monkeypatch, tmp_path):
-        now = now_utc().replace(tzinfo=None)
+        # SQLite stores naive UTC. At 16:01 UTC Shanghai is already on the next day.
+        now = datetime(2026, 12, 26, 16, 1, 17)
         with session_scope() as db:
             db.add(
                 StrategyRun(
@@ -156,7 +157,7 @@ def test_dream_executor_reads_reports_and_memories(monkeypatch, tmp_path) -> Non
             )
             db.commit()
 
-        executor = build_dream_tool_executor(now_utc().date())
+        executor = build_dream_tool_executor(date(2026, 12, 27))
         reports = executor("dream_read_reports", {"offset": 0, "limit": 10}, None)
         assert reports["ok"] is True
         assert reports["total"] == 1
@@ -178,6 +179,48 @@ def test_dream_executor_reads_reports_and_memories(monkeypatch, tmp_path) -> Non
         )
         assert written["ok"] is True
     reset_db_state()
+
+
+@pytest.mark.parametrize(
+    ("midnight_utc", "report_day"),
+    [
+        (datetime(2026, 12, 26, 16), date(2026, 12, 27)),
+        (datetime(2026, 12, 31, 16), date(2027, 1, 1)),
+    ],
+)
+def test_dream_and_daily_report_split_at_shanghai_midnight(
+    api, monkeypatch, midnight_utc, report_day
+) -> None:
+    # Reproduce a report requested just after midnight. The previous run finishes
+    # today but belongs to yesterday because the report groups by start time.
+    clock = midnight_utc.replace(tzinfo=timezone.utc) + timedelta(minutes=1)
+    monkeypatch.setattr("app.services.aniu_service.now_utc", lambda: clock)
+    with session_scope() as db:
+        for label, start in [
+            ("before", midnight_utc - timedelta(microseconds=1)),
+            ("at", midnight_utc),
+        ]:
+            db.add(
+                StrategyRun(
+                    status="completed",
+                    run_type="analysis",
+                    started_at=start,
+                    finished_at=midnight_utc + timedelta(seconds=1),
+                    final_answer=label,
+                )
+            )
+
+    endpoint = "/api/aniu/runs/daily-report"
+    for day, label in [(report_day - timedelta(days=1), "before"), (report_day, "at")]:
+        params = {} if day == report_day else {"date": day.isoformat()}
+        response = api.get(endpoint, params=params)
+        assert response.status_code == 200
+        report = response.json()
+        assert report["date"] == day.isoformat()
+        assert [r["final_answer"] for r in report["runs"]] == [label]
+        dream = build_dream_tool_executor(day)("dream_read_reports", {}, None)
+        assert dream["ok"] and dream["total"] == 1
+        assert dream["runs"] == report["runs"]
 
 
 def test_dream_executor_memory_write_version_conflict(monkeypatch, tmp_path) -> None:
