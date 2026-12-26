@@ -26,11 +26,25 @@
         <span class="rd-muted">已返回　{{Object.keys(u.stages).map(label).join(' / ') || '等待响应'}}</span>
       </div>
     </div>
+    <details v-if="quality.count && showRecord" class="rd-surface">
+      <summary>运行质量 · 已加载 {{quality.count}} 轮研究记录</summary>
+      <div class="rd-stats">
+        <div>数据校验通过<b>{{quality.validation}}</b></div>
+        <div>资讯读取就绪<b>{{quality.news}}</b></div>
+        <div>就绪后失效<b>{{quality.expired}} 轮</b></div>
+        <div>角色降级<b>{{quality.degraded}} 轮</b></div>
+        <div>已拦截未发送<b>{{quality.unsent}} 笔</b></div>
+        <div>执行报告待确认<b>{{quality.unresolved}} 笔</b></div>
+      </div>
+      <p>按当轮记录统计，缺失字段不计入分母。待确认数以当时的执行报告为准，最新状态请查看委托对账。</p>
+    </details>
     <details v-if="desk?.news_preparations?.length" class="rd-surface">
       <summary>独立后台资讯准备 · 最近 {{desk.news_preparations.length}} 批（不重复计入交易任务）</summary>
-      <table><thead><tr><th>批次</th><th>开始</th><th>状态</th><th>Jin10</th><th>CLS</th><th>Token（缺回执为估算）</th></tr></thead>
+      <table><thead><tr><th>批次</th><th>开始</th><th>阶段</th><th>耗时</th><th>状态</th><th>Jin10</th><th>CLS</th><th>Token（缺回执为估算）</th></tr></thead>
       <tbody><tr v-for="batch in desk.news_preparations" :key="batch.id"><td>#{{batch.id}}</td><td>{{formatTime(batch.started_at)}}</td>
-        <td>{{batch.status}}</td><td>{{batch.source_status.jin10 ?? '—'}}</td><td>{{batch.source_status.cls ?? '—'}}</td>
+        <td>{{batch.usage.preparation_stage === 'warm' ? '预热' : batch.usage.preparation_stage === 'slot' ? '临近任务' : '—'}}</td>
+        <td>{{batch.usage.preparation_seconds == null ? '—' : batch.usage.preparation_seconds + ' 秒'}}</td>
+        <td>{{label(batch.status)}}</td><td>{{label(batch.source_status.jin10)}}</td><td>{{label(batch.source_status.cls)}}</td>
         <td>{{batch.usage.tokens == null ? '未确认' : batch.usage.tokens.toLocaleString()}}</td></tr></tbody></table>
     </details>
     <EventFeed v-if="tab==='events'" ref="feed"/>
@@ -63,7 +77,11 @@
         <section v-if="d.market_data_state || d.news_preparation" class="rd-surface">
           <h2>研究资料与写入资格</h2>
           <p v-if="d.market_data_state">行情采集 {{d.market_data_state.acquisition}} · 覆盖 {{d.market_data_state.coverage_complete?'完整':'不完整'}} · 时效 {{d.market_data_state.fresh?'有效':'缺失/过期'}} · 历史研究 {{d.market_data_state.historical_research_allowed?'有闭盘证据':'无已核验历史快照'}} · 行情写入资格 {{d.market_data_state.write_eligible_market?'通过行情项（其他门禁仍需验证）':'未通过'}}</p>
-          <p v-if="d.news_preparation">后台资讯批次 {{d.news_preparation.preparation_id ?? '—'}} · {{d.news_preparation.background_snapshot_state}} · {{d.news_preparation.write_eligible?'通过资讯项':'未确认写入资格'}}</p>
+          <p v-if="d.news_preparation">后台资讯批次 {{d.news_preparation.preparation_id ?? '—'}} · {{label(d.news_preparation.background_snapshot_state)}} · {{d.news_preparation.write_eligible?'通过资讯项':'未确认写入资格'}}
+            <span v-if="d.news_preparation.used_sources"> · 分析来源 {{d.news_preparation.used_sources.join(' / ') || '无'}}</span>
+            <span v-if="d.news_preparation.background_age_seconds != null"> · 读取时已过 {{d.news_preparation.background_age_seconds}} 秒</span>
+            <span v-if="d.news_preparation.decision_age_seconds != null"> · 决策时已过 {{d.news_preparation.decision_age_seconds}} 秒</span>
+          </p>
           <p v-if="d.research_degraded?.length" class="rd-warn">研究降级：{{d.research_degraded.join('、')}}</p>
         </section>
         <section class="rd-surface">
@@ -139,7 +157,7 @@ import { BrainCircuit, Workflow, Newspaper, ChartColumn, History, Settings2, Ref
 import { api } from '@/services/api'
 import { formatMinuteTime,formatTime } from '@/utils/formatters'
 import { money, percent, tone } from '@/components/overview/portfolio'
-import { decisionStatus, describe, label } from '@/features/research/display'
+import { decisionStatus, describe, label, runQuality } from '@/features/research/display'
 import type { Desk, RecordDetail } from '@/features/research/types'
 import EventFeed from '@/features/research/EventFeed.vue'
 import Settings from '@/features/research/Settings.vue'
@@ -162,6 +180,7 @@ const tabs=[
 const tab=ref('agents'), id=ref(0), desk=ref<Desk>(), d=ref<RecordDetail>(), error=ref(''),busy=ref(false)
 const feed=ref<InstanceType<typeof EventFeed>>()
 const selected=computed(()=>desk.value?.runs.find(r=>r.run_id===id.value))
+const quality=computed(()=>runQuality(desk.value?.runs ?? []))
 const performance=computed(()=>d.value?.snapshot.portfolio?.stats)
 const warning=computed(()=>d.value?.usage.stop || d.value?.blocked || d.value?.execution?.blocked_actions?.[0]?.reason)
 const showRecord=computed(()=>!['events','settings','market','journal','quotes'].includes(tab.value))

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextvars import ContextVar
 from typing import Any
 
 import httpx
@@ -26,6 +27,36 @@ _MESSAGE_FIELDS: tuple[str, ...] = (
     "description",
 )
 _SUCCESS_CODES = (0, 200)
+
+
+dispatch_cancel = ContextVar("mx_dispatch_cancel", default=None)
+
+
+class WriteNotSent(RuntimeError):
+    """Raised exclusively before dispatch, never for transport failures."""
+
+
+def dispatch_timeout(*, trading: bool) -> float:
+    """Last gate after all blocking preflight reads and intent registration."""
+    from app.services.research.budget import scope
+    try:
+        if trading:
+            from skills.mx_core.execution import is_market_open
+            if not is_market_open():
+                raise RuntimeError("非交易时段，计划已过期")
+        event = dispatch_cancel.get()
+        if event is not None and event.is_set():
+            raise RuntimeError("运行已中止")
+        budget = scope.get()
+        if budget is None:
+            return 30.0
+        budget.before_execution()
+        remaining = budget.remaining()
+        if remaining <= 0:
+            raise RuntimeError("任务已过期")
+        return min(30.0, remaining)
+    except Exception as exc:
+        raise WriteNotSent(f"写入前拦截，未发送请求。{exc}") from exc
 
 
 class MXBusinessRejected(RuntimeError):
@@ -70,7 +101,14 @@ class MXClient:
         from app.services.tool_invocation_log_service import instrument_invocation
 
         with instrument_invocation(endpoint, payload) as invocation:
-            response = self._client.post(url, json=payload)
+            # The logging context can itself block. Check again at the HTTP boundary.
+            options = {}
+            if endpoint in {"/api/claw/mockTrading/trade", "/api/claw/mockTrading/cancel",
+                            "/api/claw/self-select/manage"}:
+                from app.services.research.budget import scope
+                if scope.get() is not None or dispatch_cancel.get() is not None:
+                    options["timeout"] = dispatch_timeout(trading=endpoint != "/api/claw/self-select/manage")
+            response = self._client.post(url, json=payload, **options)
             try:
                 response.raise_for_status()
             except httpx.HTTPStatusError as exc:

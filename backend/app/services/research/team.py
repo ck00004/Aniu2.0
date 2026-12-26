@@ -22,7 +22,7 @@ from app.services.mx_skill_service import mx_skill_service
 from app.services.runs.actions import extract_planned_actions
 from app.services.service_values import SHANGHAI_TZ
 
-from .analysis import compact, portfolio, read_results, symbols, tool_evidence
+from .analysis import compact, portfolio, positions_complete, read_results, symbols, tool_evidence
 from .budget import Budget, BudgetExceeded, Options, stage
 from .events import digest
 from .profiles import for_role
@@ -379,6 +379,32 @@ def trade_detail_codes(watch_codes, accounts, limit=TRADE_MINUTE_LIMIT):
     return all_codes[:limit], all_codes[limit:]
 
 
+def _phase(at):
+    hm = at.strftime("%H:%M")
+    for end, name in (("09:15", "pre"), ("09:30", "auction"), ("11:30", "morning"),
+                      ("13:00", "lunch"), ("15:00", "afternoon")):
+        if hm < end:
+            return name
+    return "closed"
+
+
+def market_expiry(as_of, max_age):
+    """The original timestamp is immutable across review and execution."""
+    try:
+        captured = datetime.fromisoformat(as_of)
+        if captured.tzinfo is None:
+            return "行情时间缺少时区"
+        captured = captured.astimezone(SHANGHAI_TZ)
+        now = datetime.now(SHANGHAI_TZ)
+        if captured.date() != now.date() or _phase(captured) != _phase(now):
+            return "行情跨日或跨交易阶段，需刷新并重新决策"
+        if not 0 <= (now - captured).total_seconds() < max_age:
+            return "自选行情超过有效期"
+    except (ValueError, TypeError, OverflowError):
+        return "行情时间无法核验"
+    return None
+
+
 class Team:
     def __init__(self, run_id, settings, emit, cancel):
         self.run_id, self.settings, self.emit = run_id, settings, emit
@@ -557,10 +583,14 @@ class Team:
         self.emit("stage", stage="research", message="读取行情、持仓和历史假设")
         self.collected_at = monotonic()
         self.budget.snapshot_start = self.collected_at
-        self.data["expires_at"] = time() + min(
-            self.options.max_age,
-            self.options.seconds - (self.collected_at - self.budget.start),
-        )
+        self.data["expires_at"] = time() + min(self.options.max_age, self.budget.remaining())
+        stamp = self.snapshot.get("overview", {}).get("as_of")
+        if stamp:
+            try:
+                original = datetime.fromisoformat(stamp).timestamp()
+                self.data["expires_at"] = min(self.data["expires_at"], original + self.options.max_age)
+            except (TypeError, ValueError, OverflowError):
+                self.data["expires_at"] = 0
         market = self.read(
             client,
             "mx_query_market",
@@ -612,6 +642,8 @@ class Team:
             )
             try:
                 if key == "holdings":
+                    if not holdings.get("positions_known"):
+                        return {"error": "持仓列表、总数或数量无法核验，不能认定空仓"}
                     empty = empty_holdings_opinion(holdings, accounts)
                     if empty is not None:
                         return empty
@@ -667,12 +699,7 @@ class Team:
         report = self.snapshot.get("overview") or {}
         if not report.get("as_of") or not report.get("complete"):
             return False
-        try:
-            now = datetime.now(SHANGHAI_TZ)
-            as_of = datetime.fromisoformat(report["as_of"])
-            return not 0 <= (now-as_of).total_seconds() < self.options.max_age
-        except (ValueError,TypeError):
-            return True
+        return market_expiry(report["as_of"], self.options.max_age) is not None
 
     def refresh_before_decision(self, client, sources):
         """At most one fresh full evidence/role cycle, before the main model sees it."""
@@ -714,6 +741,29 @@ class Team:
                             )
             self.snapshot["prior"] = list(prior.values())
 
+    def recheck_watch(self, client, decision):
+        """Refresh list identity once after review, before our own first change."""
+        report = self.snapshot.get("overview")
+        if (not report or not self.data.get("plans") or decision.get("review_block")
+                or not decision.get("data_validation_passed")):
+            return
+        try:
+            expected = {q["symbol"] for q in report["quotes"]} | set(report["missing"])
+            actual = set(market_feed.watch_codes(self.read(client, "mx_get_self_selects")))
+            if actual != expected:
+                raise market_feed.FeedError("复核期间自选清单发生变化，需重新决策")
+            issue = market_expiry(report.get("as_of"), self.options.max_age)
+            if issue:
+                raise market_feed.FeedError(issue)
+        except (market_feed.FeedError, KeyError, TypeError, ValueError) as exc:
+            reason = str(exc) or "复核后无法确认自选清单"
+            self.data["blocked"] = decision["review_block"] = reason
+            self.data["validation_passed"] = decision["data_validation_passed"] = False
+            self.data.setdefault("market_data_state", {}).update(fresh=False, write_eligible_market=False)
+            decision["plan_revisions"][-1]["status"] = "blocked"
+            report["complete"] = False
+            report["issues"].append(reason)
+
     def validate(self, decision):
         self.budget.check()
         self.snapshot["tools"] = tool_evidence(decision)
@@ -730,17 +780,11 @@ class Team:
             and (self.custom_team or getattr(self.settings, "run_type", "analysis") in {"analysis", "trade"})
         ):
             try:
-                if report.get("as_of"):
-                    captured = datetime.fromisoformat(report["as_of"])
-                    now = datetime.now(SHANGHAI_TZ)
-                    elapsed = (now - captured).total_seconds()
-                    def phase(at):
-                        hm=at.strftime("%H:%M")
-                        return next((key for boundary,key in (("09:15","pre"),("09:30","auction"),("11:30","morning"),("13:00","lunch"),("15:00","afternoon")) if hm<boundary),"closed")
-                    if captured.date() != now.date() or phase(captured) != phase(now):
-                        raise market_feed.FeedError("行情跨日或跨交易阶段，需刷新并重新决策")
-                    if elapsed < 0 or elapsed > self.options.max_age:
-                        raise market_feed.FeedError("自选行情超过有效期")
+                stamp = report.get("as_of")
+                self.budget.market_validator = lambda: market_expiry(stamp, self.options.max_age)
+                issue = self.budget.market_validator()
+                if issue:
+                    raise market_feed.FeedError(issue)
                 current = set(market_feed.watch_codes(data.get("mx_get_self_selects")))
                 expected = {q["symbol"] for q in report["quotes"]} | set(
                     report["missing"]
@@ -760,6 +804,11 @@ class Team:
                     | {"gotdx_overview"}
                 )
         plans = extract_planned_actions(decision.get("tool_calls"))
+        if (plans and "mx_get_positions" in data and not positions_complete(data["mx_get_positions"])):
+            decision["data_validation_passed"] = False
+            decision["missing_required_tools"] = sorted(
+                set(decision.get("missing_required_tools") or []) | {"mx_get_positions"}
+            )
         if self.custom_team and plans:
             missing = _profile_checks(self.settings, self.options, decision, plans, data, self.snapshot)
             if missing:
@@ -820,6 +869,14 @@ class Team:
         self.budget.check()
         if monotonic() - self.collected_at >= self.options.max_age:
             reason = "研究快照超过有效期，需重新核验"
+        if self.budget.market_validator:
+            issue = self.budget.market_validator()
+            if issue:
+                reason = issue
+                report["issues"].append(issue)
+                report["complete"] = False
+                self.data.setdefault("market_data_state", {}).update(fresh=False, write_eligible_market=False)
+                self.data["validation_passed"] = decision["data_validation_passed"] = False
         if reason:
             self.data["blocked"] = decision["review_block"] = reason
             history[-1]["status"] = "blocked"

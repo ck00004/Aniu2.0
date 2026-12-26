@@ -92,6 +92,36 @@ def _matched_samples(orders, positions, rows):
     return account.build_trade_summaries(valid, rows), sorted(excluded)[:40]
 
 
+def positions_complete(positions):
+    """Only an unambiguous, complete response can prove an empty account."""
+    body = positions.get("data") if isinstance(positions, dict) else None
+    if isinstance(body, list):
+        rows = body
+    elif isinstance(body, dict):
+        lists = [body[k] for k in ("posList", "rows", "data", "list") if k in body]
+        if len(lists) != 1 or not isinstance(lists[0], list):
+            return False
+        rows = lists[0]
+        if body.get("hasMore") or body.get("has_more"):
+            return False
+        for field in ("posCount", "totalNum", "total", "totalRecordCount"):
+            if field in body and str(body[field]).strip() != str(len(rows)):
+                return False
+    else:
+        return False
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return False
+        symbol = str(row.get("secCode") or row.get("stockCode") or row.get("symbol") or "").split(".")[0]
+        qty = str(row.get("count", "")).strip()
+        if (not re.fullmatch(r"[0-9]{6}", symbol) or symbol in seen
+                or not re.fullmatch(r"[0-9]+", qty)):
+            return False
+        seen.add(symbol)
+    return len(rows) <= 80
+
+
 def portfolio(data):
     balance = data.get("mx_get_balance")
     positions = data.get("mx_get_positions")
@@ -107,20 +137,8 @@ def portfolio(data):
     )
     orders = account.build_orders_overview(data.get("mx_get_orders"))
     closed, excluded = _matched_samples(orders, positions, rows)
-    raw_positions = (positions or {}).get("data")
-    if isinstance(raw_positions, dict):
-        raw_positions = next(
-            (
-                raw_positions[k]
-                for k in ("posList", "rows", "data", "list")
-                if isinstance(raw_positions.get(k), list)
-            ),
-            None,
-        )
     return dict(
-        positions_known=isinstance(raw_positions, list)
-        and all(isinstance(r, dict) for r in raw_positions)
-        and len(rows) <= 80,
+        positions_known=positions_complete(positions),
         assets=acct.get("total_assets"),
         cash=acct.get("cash_balance"),
         ratio=acct.get("total_position_ratio"),

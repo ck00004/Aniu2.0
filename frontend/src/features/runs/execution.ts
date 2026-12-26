@@ -62,6 +62,7 @@ function getActionStatusMeta(status: unknown): { label: string, tone: ActionTone
     failed: { label: '失败', tone: 'error' },
     failed_retryable: { label: '待重试', tone: 'warning' },
     failed_terminal: { label: '终止失败', tone: 'error' },
+    blocked_not_sent: { label: '已拦截，未发送', tone: 'warning' },
   }
   return mapping[normalized] ?? { label: normalized || '未知状态', tone: 'neutral' }
 }
@@ -312,7 +313,8 @@ export function getRunActions(detail: RunDetail): RunActionViewModel[] {
   const actions = Array.isArray(detail.actions) ? detail.actions : []
 
   return actions.map((action) => {
-    const statusMeta = getActionStatusMeta(action.status)
+    const status = action.phase === 'blocked_not_sent' ? action.phase : action.status
+    const statusMeta = getActionStatusMeta(status)
     const plannedPayload = getObjectValue(action.planned_action_payload)
     const executedPayload = getObjectValue(action.executed_action_payload)
     const argumentsPayload = getObjectValue(action.arguments_payload)
@@ -340,7 +342,7 @@ export function getRunActions(detail: RunDetail): RunActionViewModel[] {
         || `${getApiToolText(action.tool_name).label}`,
       toolLabel: getApiToolText(action.tool_name).label,
       toolName: action.tool_name,
-      status: action.status,
+      status,
       statusText: statusMeta.label,
       tone: statusMeta.tone,
       resultSummary: getStringValue(action.result_summary),
@@ -356,7 +358,8 @@ export function getRunActions(detail: RunDetail): RunActionViewModel[] {
 export function getSelfSelectChanges(detail: RunDetail) {
   const changes = (detail.executed_actions ?? [])
     .filter((item): item is Record<string, unknown> => isRecord(item))
-    .filter((item) => String(item.action ?? '').toUpperCase() === 'MANAGE_SELF_SELECT')
+    .filter((item) => String(item.action ?? '').toUpperCase() === 'MANAGE_SELF_SELECT'
+      && item.noop !== true && item.verified === true)
     .map((item) => parseSelfSelectChange(item.query ?? item.symbol))
     .filter((item): item is SelfSelectChange => item !== null)
 

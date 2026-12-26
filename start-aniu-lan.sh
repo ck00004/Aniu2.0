@@ -81,7 +81,9 @@ with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=
                 ready = health.get("service") == "aniu-marketd"
             else:
                 boot = c.get("/health/migration").raise_for_status().json()
-                ready = health.get("status") == "ok" and boot.get("status") == "ready"
+                from app import __version__
+                ready = (health.get("status") == "ok" and boot.get("status") == "ready"
+                         and health.get("version") == __version__)
                 if ready and service == "frontend":
                     page = c.get("/login").raise_for_status()
                     ready = 'id="app"' in page.text and "/assets/" in page.text

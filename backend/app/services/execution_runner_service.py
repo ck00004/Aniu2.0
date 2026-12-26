@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
@@ -18,6 +18,8 @@ from app.db.models import (
 )
 from app.services.mx_skill_service import mx_skill_service
 from app.services.research.budget import BudgetExceeded, scope
+from app.services.llm_service import LLMStreamCancelled
+from skills.mx_core.client import dispatch_cancel
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,7 @@ class ExecutionRunSummary:
     action_status_counts: dict[str, int]
     unresolved_count: int
     error_message: str | None
+    blocked: list[dict[str, Any]] = field(default_factory=list)
 
 
 class ExecutionRunnerService:
@@ -94,11 +97,10 @@ class ExecutionRunnerService:
         executed_actions: list[dict[str, Any]] = []
         execution_tool_calls: list[dict[str, Any]] = []
 
+        blocked = []
         for action_id in action_ids:
-            # 每个动作执行前检查中止：中止请求优先于后续真实交易。
-            if cancel_event is not None and cancel_event.is_set():
-                break
             if self._has_ambiguous_run(run_id):
+                # Do not turn another worker's executing/unknown intent into zero sends.
                 break
             action_snapshot = self._get_action(action_id)
             if action_snapshot is None:
@@ -109,23 +111,24 @@ class ExecutionRunnerService:
             )
             attempt = 0
             while attempt < effective_max_attempts:
-                if cancel_event is not None and cancel_event.is_set():
-                    break
-                if (budget := scope.get()) is not None:
-                    try:
+                try:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise BudgetExceeded("运行已中止")
+                    if (budget := scope.get()) is not None:
                         budget.before_execution()
-                    except BudgetExceeded as exc:
-                        # A previous order may have succeeded. Keep its audit trail intact.
-                        with session_scope() as db:
-                            db.execute(
-                                update(StrategyRunAction)
-                                .where(
-                                    StrategyRunAction.id == action_id,
-                                    StrategyRunAction.status.in_(_EXECUTABLE_ACTION_STATUSES),
-                                )
-                                .values(status="failed_terminal", result_summary="未发送", error_message=str(exc))
-                            )
-                        break
+                except (BudgetExceeded, LLMStreamCancelled) as exc:
+                    # A previous action may have succeeded. Only claim untouched drafts.
+                    with session_scope() as db:
+                        saved = db.execute(
+                            update(StrategyRunAction)
+                            .where(StrategyRunAction.id == action_id,
+                                   StrategyRunAction.status == "planned")
+                            .values(status="failed_terminal", phase="blocked_not_sent",
+                                    result_summary="未发送", error_message=str(exc))
+                        )
+                        if saved.rowcount == 1:
+                            blocked.append(self._unsent(action_snapshot, str(exc)))
+                    break
                 attempt += 1
                 action = self._mark_action_executing(action_id)
                 if action is None:
@@ -145,13 +148,17 @@ class ExecutionRunnerService:
                     status="running",
                     attempt=attempt,
                 )
-                result = mx_skill_service.execute_tool(
-                    client=client,
-                    app_settings=app_settings,
-                    tool_name=action.tool_name,
-                    arguments=arguments,
-                    run_id=run_id,
-                )
+                cancel_token = dispatch_cancel.set(cancel_event)
+                try:
+                    result = mx_skill_service.execute_tool(
+                        client=client,
+                        app_settings=app_settings,
+                        tool_name=action.tool_name,
+                        arguments=arguments,
+                        run_id=run_id,
+                    )
+                finally:
+                    dispatch_cancel.reset(cancel_token)
                 _emit(
                     "tool_call",
                     phase="execution",
@@ -178,6 +185,9 @@ class ExecutionRunnerService:
                     result=result,
                     max_attempts=effective_max_attempts,
                 )
+                if result.get("blocked_not_sent") is True:
+                    blocked.append(self._unsent(action, str(result["error"])))
+                    break
                 if success:
                     if normalized_action is not None:
                         executed_actions.append(normalized_action)
@@ -199,10 +209,17 @@ class ExecutionRunnerService:
         return ExecutionRunSummary(
             executed_actions=executed_actions,
             execution_tool_calls=execution_tool_calls,
+            blocked=blocked,
             action_status_counts=status_counts,
             unresolved_count=unresolved_count,
             error_message=error_message,
         )
+
+    @staticmethod
+    def _unsent(action, reason):
+        return dict(tool_name=action.tool_name, action_type=action.action_type,
+                    planned_action=action.planned_action_payload, reason=reason,
+                    write_attempts=0, phase="blocked_not_sent")
 
     @staticmethod
     def _has_ambiguous_run(run_id: int) -> bool:
@@ -288,6 +305,8 @@ class ExecutionRunnerService:
                 raise RuntimeError(
                     f"动作当前状态为 {action.status}，仅失败动作允许手动重试"
                 )
+            if action.phase == "blocked_not_sent":
+                raise RuntimeError("计划已过期或被拦截，需重新运行任务，禁止补发")
             run_id = action.run_id
             tool_name = str(action.tool_name or "")
             arguments = (
@@ -306,9 +325,14 @@ class ExecutionRunnerService:
                 )
             )
 
+        if self._has_ambiguous_run(run_id):
+            raise RuntimeError("本轮仍有未确认写入，需先对账")
         claimed = None
         with session_scope() as db:
             record = db.get(ResearchRecord, run_id)
+            if record and (record.payload.get("news_preparation")
+                           or record.payload.get("snapshot", {}).get("overview")):
+                raise RuntimeError("历史行情或资讯授权不可重放，需重新运行任务")
             if record and record.payload.get("options", {}).get("collaborate"):
                 data = record.payload
                 review = data.get("review") or {}
@@ -486,7 +510,7 @@ class ExecutionRunnerService:
         if not isinstance(executed_action, dict):
             return
         action_name = str(executed_action.get("action") or "").upper()
-        if action_name not in {"BUY", "SELL", "CANCEL", "MANAGE_SELF_SELECT"}:
+        if action_name not in {"BUY", "SELL", "CANCEL"}:
             return
         from sqlalchemy import and_
         from sqlalchemy import update as sa_update
@@ -566,7 +590,7 @@ class ExecutionRunnerService:
                     finished_at=finished_at,
                 )
             )
-            action.phase = "executed"
+            action.phase = "blocked_not_sent" if result.get("blocked_not_sent") is True else "executed"
             action.updated_at = finished_at
             action.result_summary = str(result.get("summary") or action.result_summary or "").strip() or None
             if success:
@@ -611,6 +635,8 @@ class ExecutionRunnerService:
         if action_name == "MANAGE_SELF_SELECT":
             entry["price_type"] = "SELF_SELECT"
             entry["status"] = "completed"
+            for flag in ("verified", "noop"):
+                entry[flag] = executed_action.get(flag) is True
             entry["query"] = str(executed_action.get("query") or "")
             entry["symbol"] = str(executed_action.get("query") or "")
         return entry
@@ -630,7 +656,8 @@ class ExecutionRunnerService:
             status = str(action.status or "planned")
             counts[status] = counts.get(status, 0) + 1
             if status != "completed":
-                unresolved_count += 1
+                if action.phase != "blocked_not_sent":
+                    unresolved_count += 1
                 unresolved_messages.append(
                     f"{action.tool_name}#{action.sequence_no}: {action.error_message or status}"
                 )

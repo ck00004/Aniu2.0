@@ -23,6 +23,8 @@ export interface NewsInput {
   references: number
 }
 export interface Usage {
+  preparation_seconds?: number
+  preparation_stage?: 'warm' | 'slot'
   news?: { requests: number, sources: Partial<Record<'jin10' | 'cls', NewsInput>> }
   active?:string[]
   events?:{role:string,kind:string,name:string,ms:number}[]
@@ -39,6 +41,8 @@ export interface Usage {
 export interface Run {
   run_id: number, started_at: string, model: string, profile: string, status: string, run_type: string,
   tokens: number, outcome: string, assisted: number
+  validated?:number|null, news_state?:string|null, news_eligible?:number|null,
+  unsent?:number|null, unresolved?:number|null, degraded?:number|null
 }
 export interface NewsPreparation { id:number, started_at:string, finished_at:string|null, status:string,
   usage:Partial<Usage>, source_status:Record<string,string> }
@@ -76,7 +80,8 @@ export interface RecordDetail {
   tracking?: Record<string,{origin?:{plan:string,run:number,time:string,price:number,remaining:number,reason:string,evidence:string[]}[], held_days?:number,since:string,days:number,initial?:Idea,latest?:Idea,peak:number|null,trough:number|null,next_check:string,timeline:{run:number,time:string,stance:string,ratio:number|null,volume:number}[]}>
   run_id: number, options: Options, model: string, profile: string, answer?: string, plan_id?: string,
   market_data_state?:{acquisition:string,coverage_complete:boolean,fresh:boolean,historical_research_allowed:boolean,write_eligible_market:boolean}
-  news_preparation?:{preparation_id?:number|null,background_snapshot_state:string,background_age_seconds?:number|null,write_eligible?:boolean}
+  news_preparation?:{preparation_id?:number|null,background_snapshot_state:string,background_age_seconds?:number|null,decision_age_seconds?:number,
+    preparation_seconds?:number,used_sources?:string[],write_eligible?:boolean}
   research_degraded?:string[]
   usage: Usage, blocked?: string, plans?: Plan[], revisions?: { revision: number, stage: string, status: string, actions: Plan[] }[],
   execution?: { overall_status: string, trades?: unknown[], cancels?: unknown[], self_selects?: unknown[], missing_required_tools: string[], blocked_actions: {reason:string}[] },
@@ -91,11 +96,14 @@ export interface RecordDetail {
       stats: {count:number, gross:number|null, win_rate:number|null, payoff:number|null}
     },
     tools?: { id: string, tool: string, query?: string, ok: boolean, sample?: string }[],
-    memory?: { id: number, content: string, kind?:string, weight?:number }[]
+    memory?: { id: number, content: string, kind?:string, weight?:number, trust_level?:string }[]
     feedback?:{symbol:string,count:number,gross:number,losses:number,last_entry:string,reminder:string}[]
   },
   intents: { action_id?:number, symbol: string, side: string, quantity: number, status: string, updated_at: string, order_id?:string }[],
-  shadows: { id: number, model: string, strategy: string, result: Opinion & {usage: Usage}, created_at: string }[]
+  shadows: { id: number, model: string, strategy: string, result: Opinion & {usage: Usage, memory_comparison?: {
+    as_of:string, without_l3:Opinion, unverified:number, empty_account:boolean|null, evidence_complete:boolean,
+    quotes:number, requested:number|null, changes:{symbol:string, with_l3:string|null, without_l3:string|null}[]
+  }}, created_at: string }[]
 }
 
 export interface EventTrail {

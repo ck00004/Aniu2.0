@@ -48,6 +48,7 @@ class ShadowRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     strategy: str = Field(min_length=2, max_length=2000)
     model: str = Field(default="", max_length=128)
+    compare_memory: bool = False
 
 
 @router.put("/options")
@@ -134,6 +135,12 @@ def research(before: int | None = None, db: Session = Depends(get_db)):
         func.json_extract(R.payload, "$.execution.overall_status").label("outcome"),
         func.json_extract(R.payload, "$.usage.tokens").label("tokens"),
         func.json_extract(R.payload, "$.options.collaborate").label("assisted"),
+        func.json_extract(R.payload, "$.validation_passed").label("validated"),
+        func.json_extract(R.payload, "$.news_preparation.background_snapshot_state").label("news_state"),
+        func.json_extract(R.payload, "$.news_preparation.write_eligible").label("news_eligible"),
+        func.json_array_length(R.payload, "$.execution.blocked_not_sent").label("unsent"),
+        func.json_array_length(R.payload, "$.execution.unresolved_actions").label("unresolved"),
+        func.json_array_length(R.payload, "$.research_degraded").label("degraded"),
     ).join(S, S.id == R.run_id)
     if before is not None:
         stmt = stmt.where(R.run_id < before)
@@ -208,7 +215,11 @@ def shadow(run_id: int, payload: ShadowRequest, db: Session = Depends(get_db)):
     if not frozen.get("as_of") or not rec.payload.get("options", {}).get("collaborate"):
         raise HTTPException(409, "请选择含独立研究快照的协作任务")
     # Only allow pre-decision fields.
-    inputs = {k: v for k, v in frozen.items() if k in variants.FROZEN}
+    inputs = variants.frozen_inputs(frozen)
+    if payload.compare_memory:
+        control = variants.frozen_inputs(frozen, reviewed_only=True)
+        if control == inputs:
+            raise HTTPException(409, "快照中没有可对照的未验证记忆，本次未调用模型")
     cfg = db.scalar(select(AppSettings).limit(1))
     if not cfg or not cfg.llm_base_url or not cfg.llm_api_key:
         raise HTTPException(409, "尚未配置模型")
@@ -240,6 +251,14 @@ def shadow(run_id: int, payload: ShadowRequest, db: Session = Depends(get_db)):
             instruction=payload.strategy,
         )
         budget.check()
+        if payload.compare_memory:
+            # No tool permissions, no history after this snapshot. Both arms
+            # share a single budget and persist only as a complete pair.
+            reviewed = opinion(
+                "shadow", control, settings, options, model=model, instruction=payload.strategy
+            )
+            budget.check()
+            result["memory_comparison"] = variants.compare_memory(inputs, result, reviewed)
     except Exception as exc:
         raise HTTPException(
             502, "影子研究未完成或输出未通过证据校验，未生成记录"

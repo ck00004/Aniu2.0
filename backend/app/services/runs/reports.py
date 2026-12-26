@@ -154,31 +154,18 @@ def build_execution_report_payload(
     # 总体状态（前端徽章）：按最严重的事实降序取值
     if blocked_actions or not_called_claims:
         overall = "NOT_CALLED"
-    elif unresolved_count > 0 or unresolved_actions:
+    elif unresolved_count > 0 or unresolved_actions or any(
+        item["status"] == "UNKNOWN" for item in self_selects
+    ):
         overall = "UNKNOWN"
-    elif any(item["status"] == "UNKNOWN" for item in self_selects):
-        overall = "UNKNOWN"
-    elif trades or cancels or self_selects:
+    elif trades or cancels:
         overall = "SUBMITTED"
+    elif self_selects:
+        overall = "VERIFIED"
     elif not data_validation_passed:
-        # 无写操作但必需数据缺失：不能显示成正常完成的无操作分析
         overall = "INCOMPLETE"
     else:
         overall = "NO_ACTION"
-    if trades or cancels or self_selects:
-        if (
-            not blocked_actions
-            and not not_called_claims
-            and unresolved_count == 0
-            and not unresolved_actions
-        ):
-            overall = (
-                "VERIFIED"
-                if all(item["status"] in {"VERIFIED", "NOOP"} for item in self_selects)
-                and not trades
-                and not cancels
-                else "SUBMITTED"
-            )
 
     return {
         "schema": "backend_execution_report_v1",
@@ -244,7 +231,7 @@ def build_backend_execution_report(
     lines.append(f"- 撤单请求（SUBMITTED）：{cancel_desc}")
 
     if self_select_actions:
-        verified = [item for item in self_select_actions if item.get("verified")]
+        verified = [item for item in self_select_actions if item.get("verified") and not item.get("noop")]
         noop = [item for item in self_select_actions if item.get("noop")]
         other = [
             item
@@ -296,6 +283,9 @@ def build_backend_execution_report(
 
     if blocked_write_drafts and decision.get("review_block"):
         lines.append("- 计划已拦截，未发送写请求。" + str(decision["review_block"]))
+    elif any(d.get("phase") == "blocked_not_sent" for d in blocked_write_drafts):
+        reasons = dict.fromkeys(str(d.get("reason") or "写入条件变化") for d in blocked_write_drafts)
+        lines.append("- 以下动作发送前拦截。" + "。".join(reasons))
     elif blocked_write_drafts:
         lines.append(
             "- 已拦截的写操作（BLOCKED_MISSING_DATA，必需数据工具未调用）："

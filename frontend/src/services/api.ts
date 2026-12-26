@@ -243,9 +243,9 @@ export const api = {
   saveOptions(values: Options) {
     return request<Options>(API_PREFIX + '/research/options', { method: 'PUT', body: JSON.stringify(values) })
   },
-  shadow(id: number, model: string, strategy: string) {
+  shadow(id: number, model: string, strategy: string, compareMemory = false) {
     return request(API_PREFIX + '/research/runs/'+id+'/shadow', {
-      method:'POST', timeoutMs: 300000, body: JSON.stringify({ model, strategy }),
+      method:'POST', timeoutMs: 300000, body: JSON.stringify({ model, strategy, compare_memory: compareMemory }),
     })
   },
   login(payload: LoginRequest) {

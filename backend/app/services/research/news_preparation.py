@@ -4,11 +4,13 @@ Only the live scheduler enables this worker. No broker client, trade tools,
 production order operations, or new recurring polling independent of slots.
 Prepared text stays in-process; costs and failures are durable and counted once.
 """
+
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from threading import Event, Lock, Thread
+from time import monotonic
 from types import SimpleNamespace
 import logging
 
@@ -17,48 +19,116 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import get_settings
 from app.db.database import session_scope
-from app.db.models import AppSettings, NewsPreparationRecord, NewsEvent, StrategySchedule
+from app.db.models import (
+    AppSettings,
+    NewsPreparationRecord,
+    NewsEvent,
+    StrategySchedule,
+)
 from app.services.service_values import SHANGHAI_TZ, _assume_utc
-from .budget import Budget, Options, scope
+from .budget import Budget, scope
 from .events import digest
 from .team import options_for
+from app.services.runs.sources import merge_prefetched_contexts
 
 log = logging.getLogger(__name__)
 LEAD_SECONDS = 120
-RELEVANT = ("llm_base_url", "llm_model", "llm_thinking_enabled", "llm_reasoning_effort",
-            "prompt_templates", "jin10_api_base_url", "cls_api_base_url", "jin10_news_limit", "cls_news_limit")
+RELEVANT = (
+    "llm_base_url",
+    "llm_model",
+    "llm_thinking_enabled",
+    "llm_reasoning_effort",
+    "prompt_templates",
+    "jin10_api_base_url",
+    "cls_api_base_url",
+    "jin10_news_limit",
+    "cls_news_limit",
+)
 
 
 def profile(settings, options):
-    return digest(([getattr(settings,k,None) for k in RELEVANT], options.models, options.incremental))
+    return digest(
+        (
+            [getattr(settings, k, None) for k in RELEVANT],
+            options.models,
+            options.incremental,
+        )
+    )
 
 
 def configured(settings):
-    return [key for key in ("jin10", "cls") if str(getattr(settings, f"{key}_api_base_url", "") or "").strip()]
+    return [
+        key
+        for key in ("jin10", "cls")
+        if str(getattr(settings, f"{key}_api_base_url", "") or "").strip()
+    ]
 
 
 def missing_meta(settings, state, *, age=None, preparation_id=None):
     sources = configured(settings)
-    return dict(configured_sources=sources, used_sources=[], background_snapshot_state=state,
-                background_age_seconds=age, preparation_id=preparation_id,
-                sources={key: dict(source_key=key, source_label=key.upper(), ok=False, incomplete=True,
-                    analysis_meta={"status":"background_"+state,"ok":False},
-                    error="后台资讯快照尚未就绪或已过期，不能当作当前有效证据") for key in sources})
+    return dict(
+        configured_sources=sources,
+        used_sources=[],
+        background_snapshot_state=state,
+        background_age_seconds=age,
+        preparation_id=preparation_id,
+        sources={
+            key: dict(
+                source_key=key,
+                source_label=key.upper(),
+                ok=False,
+                incomplete=True,
+                analysis_meta={"status": "background_" + state, "ok": False},
+                error="后台资讯快照尚未就绪或已过期，不能当作当前有效证据",
+            )
+            for key in sources
+        },
+    )
+
+
+def _lane_complete(entry):
+    status = (entry.get("analysis_meta") or {}).get("status")
+    return (
+        entry.get("ok") is True
+        and not entry.get("incomplete")
+        and not entry.get("has_more")
+        and status in {"ok", "cached", "no_items"}
+    )
 
 
 def snapshot_complete(meta, settings):
-    """Check each configured lane; no-events is valid only on successful fetch."""
-    if not isinstance(meta, dict):
-        return not configured(settings)
-    entries = meta.get("sources") or {}
-    for key in configured(settings):
-        entry = entries.get(key) or {}
-        status = (entry.get("analysis_meta") or {}).get("status")
-        if entry.get("ok") is not True or entry.get("incomplete") or entry.get("has_more"):
-            return False
-        if status not in {"ok", "cached", "no_items"}:
-            return False
-    return True
+    entries = (meta or {}).get("sources") or {}
+    return all(_lane_complete(entries.get(key) or {}) for key in configured(settings))
+
+
+def _read_only_subset(context, meta, valid):
+    """Rebuild from server-sized sections only. Do not relabel a failed lane."""
+    from app.services.runs.news_context import _digest
+
+    parts, blocks, used = [], [], []
+    offset = 0
+    for block in meta.get("news_blocks", []):
+        key, length = block["source"], block["length"]
+        text = (context or "")[offset : offset + length]
+        offset += length + 2
+        if key in valid and text and _digest(text) == block["checksum"]:
+            parts.append(text)
+            blocks.append(block)
+            used.append(key)
+    for key, entry in list(meta["sources"].items()):
+        if key not in valid:
+            meta["sources"][key] = dict(
+                source_key=key,
+                source_label=entry.get("source_label", key),
+                ok=False,
+                incomplete=True,
+                analysis_meta={"status": "unavailable"},
+                error="本路资讯缺失、不完整或已修订，不得用于交叉确认",
+            )
+    meta.update(
+        used_sources=used, news_blocks=blocks, background_snapshot_state="partial"
+    )
+    return merge_prefetched_contexts(*parts), meta
 
 
 class NewsPreparationService:
@@ -69,6 +139,7 @@ class NewsPreparationService:
         self.thread = None
         self.cache = None
         self.attempted = {}
+        self.recent_seconds = {}
         self.active = False
 
     def start(self):
@@ -76,7 +147,9 @@ class NewsPreparationService:
             return
         self.stop_event.clear()
         self.active = True
-        self.thread = Thread(target=self._loop, name="aniu-news-preparation", daemon=True)
+        self.thread = Thread(
+            target=self._loop, name="aniu-news-preparation", daemon=True
+        )
         self.thread.start()
 
     def stop(self):
@@ -92,25 +165,60 @@ class NewsPreparationService:
             if saved is None:
                 return None
             options = options_for(db)
-            settings = SimpleNamespace(**{k:getattr(saved,k,None) for k in RELEVANT if not k.endswith("_news_limit")},
-                llm_api_key=saved.llm_api_key, timeout_seconds=options.seconds,
-                jin10_news_limit=env.jin10_news_limit, cls_news_limit=env.cls_news_limit,
-                jin10_api_timeout_seconds=env.jin10_api_timeout_seconds, cls_api_timeout_seconds=env.cls_api_timeout_seconds)
-            settings.jin10_api_base_url = saved.jin10_api_base_url or env.jin10_api_base_url
+            settings = SimpleNamespace(
+                **{
+                    k: getattr(saved, k, None)
+                    for k in RELEVANT
+                    if not k.endswith("_news_limit")
+                },
+                llm_api_key=saved.llm_api_key,
+                timeout_seconds=options.seconds,
+                jin10_news_limit=env.jin10_news_limit,
+                cls_news_limit=env.cls_news_limit,
+                jin10_api_timeout_seconds=env.jin10_api_timeout_seconds,
+                cls_api_timeout_seconds=env.cls_api_timeout_seconds,
+            )
+            settings.jin10_api_base_url = (
+                saved.jin10_api_base_url or env.jin10_api_base_url
+            )
             settings.cls_api_base_url = saved.cls_api_base_url or env.cls_api_base_url
             if not configured(settings):
                 return None
             candidates = []
-            for row in db.scalars(select(StrategySchedule).where(StrategySchedule.enabled.is_(True))).all():
+            fingerprint = profile(settings, options)
+            # Incremental sources can warm their checkpoint ahead of a slow slot.
+            # Always perform a separate near-slot fetch with its own real cutoff.
+            elapsed = self.recent_seconds.get(fingerprint, LEAD_SECONDS)
+            lead = min(
+                LEAD_SECONDS, max(5, options.max_age // 3), max(10, int(elapsed) + 5)
+            )
+            warm = min(900, max(LEAD_SECONDS, int(elapsed) + lead + 15))
+            for row in db.scalars(
+                select(StrategySchedule).where(StrategySchedule.enabled.is_(True))
+            ).all():
                 due = _assume_utc(row.next_run_at)
                 retry = _assume_utc(row.retry_after_at)
                 retry_deadline = _assume_utc(row.retry_deadline_at)
-                if retry and retry_deadline and now < retry_deadline and (due is None or retry < due):
+                if (
+                    retry
+                    and retry_deadline
+                    and now < retry_deadline
+                    and (due is None or retry < due)
+                ):
                     due = retry
-                if due and due.astimezone(SHANGHAI_TZ).date() == now.astimezone(SHANGHAI_TZ).date() and -300 <= (due-now).total_seconds() <= LEAD_SECONDS:
-                    candidates.append((due, row.id))
-            for due, sid in sorted(candidates):
-                key = (profile(settings, options), f"{sid}:{due.isoformat()}")
+                if (
+                    not due
+                    or due.astimezone(SHANGHAI_TZ).date()
+                    != now.astimezone(SHANGHAI_TZ).date()
+                ):
+                    continue
+                delta = (due - now).total_seconds()
+                if -300 <= delta <= lead:
+                    candidates.append((due, row.id, "slot"))
+                elif options.incremental and lead < delta <= warm and elapsed >= lead:
+                    candidates.append((due, row.id, "warm"))
+            for due, sid, stage_name in sorted(candidates):
+                key = (fingerprint, f"{sid}:{due.isoformat()}:{stage_name}")
                 if key not in self.attempted:
                     return key, settings, options
         return None
@@ -120,7 +228,11 @@ class NewsPreparationService:
             with session_scope() as db:
                 # A previous process may have stopped mid-request; never claim
                 # unknown provider usage is zero or replay it as a completed batch.
-                db.execute(update(NewsPreparationRecord).where(NewsPreparationRecord.status == "running").values(status="interrupted"))
+                db.execute(
+                    update(NewsPreparationRecord)
+                    .where(NewsPreparationRecord.status == "running")
+                    .values(status="interrupted")
+                )
         except Exception:
             log.exception("Could not reconcile interrupted news preparation")
         while not self.stop_event.is_set():
@@ -136,6 +248,7 @@ class NewsPreparationService:
     def prepare(self, key, settings, options, at):
         """No communication with brokerage. One independently budgeted source batch."""
         from app.services.runs.news import prefetch_analysis_context
+
         if not self.collection.acquire(blocking=False):
             return
         try:
@@ -143,76 +256,169 @@ class NewsPreparationService:
                 return
             # Keep bounded in-process slot deduplication. DB records persist cost.
             cutoff = at.timestamp() - 86400
-            self.attempted = {item:stamp for item,stamp in self.attempted.items() if stamp >= cutoff}
+            self.attempted = {
+                item: stamp for item, stamp in self.attempted.items() if stamp >= cutoff
+            }
             self.attempted[key] = at.timestamp()
             with session_scope() as db:
-                row = NewsPreparationRecord(started_at=at.astimezone(timezone.utc),slot=key[1],status="running",usage={},source_status={})
-                db.add(row); db.flush(); pid=row.id
+                row = NewsPreparationRecord(
+                    started_at=at.astimezone(timezone.utc),
+                    slot=key[1],
+                    status="running",
+                    usage={},
+                    source_status={},
+                )
+                db.add(row)
+                db.flush()
+                pid = row.id
+            started = monotonic()
             budget = Budget(options, self.stop_event)
             token = scope.set(budget)
             context, meta, state = None, None, "failed"
             try:
-                context, meta = prefetch_analysis_context(at, settings=settings, emit=None)
+                context, meta = prefetch_analysis_context(
+                    at, settings=settings, emit=None
+                )
                 budget.check()
                 state = "ready" if snapshot_complete(meta, settings) else "partial"
             except Exception:
-                log.warning("Background news preparation %s incomplete", pid, exc_info=True)
+                log.warning(
+                    "Background news preparation %s incomplete", pid, exc_info=True
+                )
             finally:
                 scope.reset(token)
             finished = datetime.now(timezone.utc)
             usage = budget.report()
-            statuses = {k:(v.get("analysis_meta") or {}).get("status", "unknown") for k,v in ((meta or {}).get("sources") or {}).items()}
+            duration = round(monotonic() - started, 3)
+            usage["preparation_seconds"] = duration
+            usage["preparation_stage"] = "warm" if key[1].endswith(":warm") else "slot"
+            if state == "ready":
+                self.recent_seconds = {key[0]: duration}
+            statuses = {
+                k: (v.get("analysis_meta") or {}).get("status", "unknown")
+                for k, v in ((meta or {}).get("sources") or {}).items()
+            }
             with session_scope() as db:
-                row = db.get(NewsPreparationRecord,pid)
-                row.finished_at, row.status, row.usage, row.source_status = finished,state,usage,statuses
+                row = db.get(NewsPreparationRecord, pid)
+                row.finished_at, row.status, row.usage, row.source_status = (
+                    finished,
+                    state,
+                    usage,
+                    statuses,
+                )
                 db.add(row)
-            # Do not replace a still-valid complete snapshot with a failed one.
-            if state == "ready" and meta is not None:
-                with self.lock:
-                    self.cache = (key[0], at, pid, context, deepcopy(meta))
+            # A newer failure cannot leave an older dual-source permission active.
+            with self.lock:
+                self.cache = (key[0], at, pid, context, deepcopy(meta), state, duration)
         finally:
             self.collection.release()
 
     @staticmethod
-    def still_current(meta, settings):
-        """A corrected/withdrawn event invalidates prior prepared text at once."""
+    def current_lanes(meta, settings):
+        valid = set()
         try:
             with session_scope() as db:
                 for key in configured(settings):
-                    entry = meta["sources"][key]
-                    count, latest = db.execute(select(func.count(), func.max(NewsEvent.id)).where(
-                        NewsEvent.feed == entry["feed_id"], NewsEvent.day == entry["feed_day"], NewsEvent.active.is_(True)
-                    )).one()
-                    revision = digest((entry["feed_id"], entry["feed_day"], entry["feed_profile"], count, latest))
-                    if revision != entry["feed_revision"]:
-                        return False
-            return True
+                    entry = ((meta or {}).get("sources") or {}).get(key, {})
+                    if not _lane_complete(entry):
+                        continue
+                    count, latest = db.execute(
+                        select(func.count(), func.max(NewsEvent.id)).where(
+                            NewsEvent.feed == entry["feed_id"],
+                            NewsEvent.day == entry["feed_day"],
+                            NewsEvent.active.is_(True),
+                        )
+                    ).one()
+                    revision = digest(
+                        (
+                            entry["feed_id"],
+                            entry["feed_day"],
+                            entry["feed_profile"],
+                            count,
+                            latest,
+                        )
+                    )
+                    if revision == entry["feed_revision"]:
+                        valid.add(key)
         except (KeyError, TypeError, SQLAlchemyError):
+            return set()
+        return valid
+
+    def still_current(self, meta, settings):
+        if (meta or {}).get("background_snapshot_state") not in (None, "ready"):
             return False
+        if self.current_lanes(meta, settings) != set(configured(settings)):
+            return False
+        with self.lock:
+            latest = self.cache
+            if (
+                latest
+                and meta.get("preparation_id")
+                and latest[2] != meta["preparation_id"]
+            ):
+                if latest[5] != "ready":
+                    return False
+                for key in configured(settings):
+                    newer = latest[4]["sources"].get(key, {})
+                    if (
+                        newer.get("feed_revision")
+                        != meta["sources"][key]["feed_revision"]
+                    ):
+                        return False
+        return True
 
     def consume(self, settings, options, now):
-        """No wait on background model or network; never relabel stale as live."""
+        """Never wait for inference. An incomplete batch is read-only."""
         with self.lock:
             saved = self.cache
         if not saved or saved[0] != profile(settings, options):
-            return None, missing_meta(settings,"pending")
-        _, at, pid, context, meta = saved
-        age = (now-at).total_seconds()
-        if now.date() != at.date() or age < 0 or age > options.max_age:
-            return None, missing_meta(settings,"stale",age=age,preparation_id=pid)
-        if not self.still_current(meta,settings):
-            return None, missing_meta(settings,"revised",age=age,preparation_id=pid)
+            return None, missing_meta(settings, "pending")
+        _, at, pid, context, meta, state, duration = saved
+        age = (now - at).total_seconds()
+        if now.date() != at.date() or not 0 <= age < options.max_age:
+            return None, missing_meta(settings, "stale", age=age, preparation_id=pid)
+        if state == "failed" or not meta:
+            return None, missing_meta(settings, "failed", age=age, preparation_id=pid)
+        valid = self.current_lanes(meta, settings)
+        # Any revision invalidates the entire formerly complete batch. A
+        # partial fetch, by contrast, may contribute its current read-only lane.
+        if state == "ready" and valid != set(configured(settings)):
+            return None, missing_meta(settings, "revised", age=age, preparation_id=pid)
+        if not valid:
+            reason = "revised" if state == "ready" else "unavailable"
+            return None, missing_meta(settings, reason, age=age, preparation_id=pid)
         result = deepcopy(meta)
-        result.update(background_snapshot_state="ready",background_age_seconds=round(age,1),preparation_id=pid,
-                      background_cutoff=at.isoformat())
-        return context,result
+        result.update(
+            background_snapshot_state=state,
+            background_age_seconds=round(age, 1),
+            preparation_id=pid,
+            preparation_seconds=duration,
+            background_cutoff=at.isoformat(),
+        )
+        if state != "ready":
+            return _read_only_subset(context, result, valid)
+        return context, result
 
     def manual_or_cached(self, settings, options, now, emit):
         from app.services.runs.news import prefetch_analysis_context
+
         if not self.collection.acquire(blocking=False):
-            return self.consume(settings,options,now)
+            return self.consume(settings, options, now)
         try:
-            return prefetch_analysis_context(now,settings=settings,emit=emit)
+            context, meta = prefetch_analysis_context(now, settings=settings, emit=emit)
+            if not meta:
+                return None, missing_meta(settings, "failed")
+            state = "ready" if snapshot_complete(meta, settings) else "partial"
+            meta.update(
+                background_snapshot_state=state,
+                background_cutoff=now.isoformat(),
+                background_age_seconds=0,
+            )
+            if state == "partial":
+                return _read_only_subset(
+                    context, meta, self.current_lanes(meta, settings)
+                )
+            return context, meta
         finally:
             self.collection.release()
 

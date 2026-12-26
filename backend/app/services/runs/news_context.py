@@ -29,6 +29,11 @@ def describe(source, text, meta, at):
     }
     analysis = meta.get("analysis_text")
     if block["version"] and isinstance(analysis, str) and analysis and text.count(analysis) == 1:
+        revision = meta.get("feed_revision")
+        if isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{64}", revision):
+            block["feed_revision"] = revision
+            if (meta.get("analysis_meta") or {}).get("status") == "cached":
+                block["cached"] = True
         offset = text.index(analysis)
         carry = meta.get("carry_length", 0)
         block.update(analysis_offset=offset, analysis_length=len(analysis), analysis_checksum=_digest(analysis))
@@ -129,6 +134,7 @@ class NewsContext:
         # newest to oldest, so each version always retains its last complete copy.
         anchors = {}
         carries = {}
+        cached_suffixes = {}
         for message, blocks in reversed(indexed_messages):
             content = message["content"]
             if not blocks or not _verified(content, blocks):
@@ -169,7 +175,16 @@ class NewsContext:
                     lane = (source, block["at"][:10])
                     if valid_span:
                         analysis = original[off:off+length]
-                        for carry, target in carries.get(lane, []):
+                        # A checkpoint may contain just the final 6000 characters.
+                        # Unlike incremental carry, require an identical feed version
+                        # and a literal suffix of the older generated diagnosis.
+                        revision = block.get("feed_revision")
+                        cache_key = (*lane, revision) if isinstance(revision, str) else None
+                        candidates = []
+                        suffix = cached_suffixes.get(cache_key)
+                        if suffix and len(analysis) > len(suffix[0]) and analysis.endswith(suffix[0]):
+                            candidates.append(suffix)
+                        for carry, target in candidates + carries.get(lane, []):
                             if analysis.count(carry) == 1:
                                 note = f"[{LABELS[source]} 原诊断重复节选，见后文 {target[11:]} 的历史承接；不代表当前有效性]"
                                 if estimate_text_tokens(note) < estimate_text_tokens(carry):
@@ -178,6 +193,9 @@ class NewsContext:
                                     break
                         # Only unchanged anchors are eligible; a reference must
                         # always point to literal content retained in this window.
+                        if (cache_key and replacement is None and block.get("cached") is True
+                                and len(analysis) == 6000):
+                            cached_suffixes[cache_key] = (analysis, block["at"])
                         size = block.get("carry_length")
                         if (replacement is None and type(size) is int and 0 < size < len(analysis)
                                 and _digest(analysis[:size]) == block.get("carry_checksum")):

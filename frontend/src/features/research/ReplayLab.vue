@@ -5,6 +5,9 @@
     <form v-if="record.options.collaborate" class="rd-row" @submit.prevent="run">
       <input v-model.trim="model" aria-label="影子模型" maxlength="128" placeholder="模型名，可留空沿用当前设置" />
       <input class="rd-grow" v-model.trim="strategy" required minlength="2" maxlength="2000" aria-label="对照策略" placeholder="输入对照策略，例如仅考察可验证的新增政策消息" />
+      <label v-if="record.snapshot.memory?.some(m => !m.trust_level || m.trust_level === 'L3')">
+        <input v-model="compareMemory" type="checkbox" /> 同快照对照 L3 未验证记忆（两次模型调用，共用预算）
+      </label>
       <button class="control" :disabled="pending">{{ pending?'正在评估…':'运行影子研究' }}</button>
     </form>
     <p v-else class="rd-warn">这轮未启用协作，没有完整的研究快照。请在配置中启用后选择新任务。</p>
@@ -13,6 +16,22 @@
       <strong>{{s.model}} · {{s.strategy}}</strong>
       <small>{{formatTime(s.created_at)}}　{{s.result.usage.tokens}} Token</small>
       <p>{{s.result.summary}}</p>
+      <template v-if="s.result.memory_comparison">
+        <p>同快照对照 · 移除 {{s.result.memory_comparison.unverified}} 条未验证记忆 · 报价
+          {{s.result.memory_comparison.quotes}} / {{s.result.memory_comparison.requested ?? '未知'}} ·
+          {{s.result.memory_comparison.evidence_complete ? '行情覆盖完整' : '证据有缺口'}} ·
+          {{s.result.memory_comparison.empty_account == null ? '仓位未知' : (s.result.memory_comparison.empty_account ? '空仓' : '有持仓')}}</p>
+        <p>仅保留复核记忆的结论　{{s.result.memory_comparison.without_l3.summary}}</p>
+        <p v-for="change in s.result.memory_comparison.changes" :key="change.symbol">
+          {{change.symbol}}　含 L3 时{{change.with_l3 ?? '未提及'}}，去除 L3 后{{change.without_l3 ?? '未提及'}}
+        </p>
+        <p v-if="!s.result.memory_comparison.changes.length">未观察到标的方向差异。</p>
+        <details><summary>对照组风险和反例</summary>
+          <p>{{s.result.memory_comparison.without_l3.risks.join(' · ')}}</p>
+          <p v-for="idea in s.result.memory_comparison.without_l3.ideas" :key="idea.symbol">{{idea.symbol}}　{{idea.reason}}　失效条件为{{idea.invalidate}}</p>
+        </details>
+        <small>两次输出也可能受模型随机性影响，不能据此推断收益或自动升级记忆等级。</small>
+      </template>
       <p class="rd-warn">{{s.result.risks.join(' · ')}}</p>
       <p v-for="idea in s.result.ideas" :key="idea.symbol">{{idea.symbol}} / {{idea.stance}}　{{idea.reason}}　失效条件为{{idea.invalidate}}</p>
     </div>
@@ -54,6 +73,7 @@ import { parseBars, replay, type Bar } from './replay'
 import type { RecordDetail } from './types'
 const props=defineProps<{record:RecordDetail}>()
 const emit=defineEmits<{reload:[id:number]}>()
+const compareMemory=ref(false)
 const model=ref(''), strategy=ref(''), pending=ref(false), error=ref('')
 const bars=ref<Bar[]>([]),cost=ref(10), symbol=ref(''),problem=ref(''),anchor=ref('snapshot')
 const codes=computed(()=>[...new Set(bars.value.map(b=>b.symbol))])
@@ -81,7 +101,7 @@ async function run(){
   pending.value=true
   error.value=''
   const id=props.record.run_id
-  try{await api.shadow(id,model.value,strategy.value);emit('reload',id)}
+  try{await api.shadow(id,model.value,strategy.value,compareMemory.value);emit('reload',id)}
   catch(e){error.value=(e as Error).message}
   finally{pending.value=false}
 }

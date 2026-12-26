@@ -1684,7 +1684,8 @@ class AniuService:
                 prefetched_context, prefetched_context_meta = self._prefetch_analysis_context(settings=settings, emit=_emit)
             if isinstance(prefetched_context_meta, dict) and "background_snapshot_state" in prefetched_context_meta:
                 team.data["news_preparation"] = {k:prefetched_context_meta.get(k) for k in
-                    ("preparation_id","background_snapshot_state","background_age_seconds","background_cutoff")}
+                    ("preparation_id","background_snapshot_state","background_age_seconds","background_cutoff",
+                     "preparation_seconds","used_sources")}
 
             _check_aborted()
             primary_prefetched_context_meta = self._select_primary_prefetched_context_meta(
@@ -1795,6 +1796,7 @@ class AniuService:
 
                 decision = revisions.current_revision(decision)
                 team.validate(decision)
+                team.recheck_watch(client, decision)
                 preparation = team.data.get("news_preparation") or {}
                 if preparation:
                     fresh = preparation.get("background_snapshot_state") == "ready"
@@ -1802,9 +1804,26 @@ class AniuService:
                         age = (now_shanghai() - datetime.fromisoformat(preparation["background_cutoff"])).total_seconds()
                         fresh = 0 <= age < team.options.max_age and news_preparation.still_current(prefetched_context_meta,settings)
                         if fresh:
+                            # A slow revision query must not extend the original cutoff.
+                            age = (now_shanghai() - datetime.fromisoformat(preparation["background_cutoff"])).total_seconds()
+                            fresh = 0 <= age < team.options.max_age
+                        if fresh:
                             # The evidence must still be valid when the runner is reached.
                             team.budget.deadline = min(team.budget.deadline, time.monotonic() + team.options.max_age - age)
-                            team.budget.snapshot_validator = lambda: news_preparation.still_current(prefetched_context_meta,settings)
+                            cutoff = datetime.fromisoformat(preparation["background_cutoff"])
+
+                            def news_valid():
+                                if not news_preparation.still_current(prefetched_context_meta, settings):
+                                    return False
+                                wall = now_shanghai()
+                                return (cutoff.date() == wall.date()
+                                        and 0 <= (wall - cutoff).total_seconds() < team.options.max_age)
+
+                            team.budget.snapshot_validator = news_valid
+                    if preparation.get("background_cutoff"):
+                        preparation["decision_age_seconds"] = round(
+                            (now_shanghai() - datetime.fromisoformat(preparation["background_cutoff"])).total_seconds(), 1
+                        )
                     preparation["write_eligible"] = bool(fresh)
                     if not fresh and actions.extract_planned_actions(decision.get("tool_calls")):
                         decision["review_block"] = "后台资讯快照未就绪、已修订或过期，写操作需新鲜证据与新决策"
@@ -1875,6 +1894,7 @@ class AniuService:
                 "prefetched_context": primary_prefetched_context_meta,
                 "prefetched_context_sources": prefetched_context_meta,
                 "execution_summary": execution_summary,
+                "execution_report": execution_report_payload,
             }
             persisted_trade_orders = [
                 {
@@ -3459,16 +3479,9 @@ class AniuService:
             return original
         if original == revised:
             return revised
-        if revised in original:
-            return original
         if original in revised:
             return revised
-        return (
-            f"{original}\n\n"
-            "[一致性检查修正说明]\n"
-            "以下内容为系统在一致性检查后生成的修正版结论，请以修正版中的自选股变更结果和工具执行记录为准。\n\n"
-            f"{revised}"
-        )
+        return "[一致性检查修正说明]\n以下为复核后的结论，执行事实以后端记录为准。\n\n" + revised
 
     def _merge_llm_response_payloads(
         self, first_payload: Any, second_payload: Any
@@ -3714,6 +3727,7 @@ class AniuService:
             followup_decision.get("final_answer"),
             merged_planned_actions,
         )
+        merged_decision.setdefault("superseded_answers", []).append(final_answer)
         merged_final_answer = self._merge_consistency_followup_final_answer(
             final_answer,
             revised_final_answer,
@@ -3863,6 +3877,7 @@ class AniuService:
             followup_decision.get("final_answer"),
             merged_planned_actions,
         )
+        merged_decision.setdefault("superseded_answers", []).append(final_answer)
         merged_final_answer = self._merge_consistency_followup_final_answer(
             final_answer,
             revised_final_answer,
@@ -4575,7 +4590,8 @@ class AniuService:
                 memories.clear()
                 memory_dropped = True
                 continue
-            raise BudgetExceeded("当前完整任务及必需工具定义超出预留上下文预算，未发送模型请求")
+            raise BudgetExceeded(f"当前完整任务及必需工具定义超出预留上下文预算，未发送模型请求"
+                                 f"（估算 {count}，目标 {limit}，后续预留 {reserve}，可用 {target}）")
 
     def _estimate_persistent_session_context_tokens(
         self,

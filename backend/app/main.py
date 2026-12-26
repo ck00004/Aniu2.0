@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import OperationalError
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from app import __version__
 from app.api.router import router as aniu_router
 from app.core.config import get_settings
 from app.core.rate_limit import rate_limit_middleware
@@ -205,7 +206,7 @@ async def serving_lifespan(app: FastAPI):
 def create_app() -> FastAPI:
     _configure_app_logging()
     settings = get_settings()
-    app = FastAPI(title=settings.app_name, lifespan=serving_lifespan)
+    app = FastAPI(title=settings.app_name, version=__version__, lifespan=serving_lifespan)
 
     if "*" in settings.cors_allow_origins:
         logger.warning(
@@ -249,7 +250,7 @@ def create_app() -> FastAPI:
 
     @app.get("/health")
     def health() -> dict[str, str]:
-        return {"status": "ok"}
+        return {"status": "ok", "version": __version__, "schema_version": VERSION}
 
     # ── Serve frontend static files when built output exists (Docker) ──
     _serve_frontend(app)

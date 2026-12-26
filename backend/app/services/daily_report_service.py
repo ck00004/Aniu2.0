@@ -208,6 +208,24 @@ def _load_trade_orders_by_run(db: Any, run_ids: list[int]) -> dict[int, list[Any
     return grouped
 
 
+def _report_answer(value):
+    text = str(value or "")
+    # Legacy reports only have a text footer. Keep the last correction plus
+    # the original backend footer, without inferring execution from prose.
+    revision = text.rfind("\n[一致性检查修正说明]\n")
+    if revision >= 0:
+        text = text[revision + 1:]
+    heading = "## 系统执行结果（后端权威记录）"
+    start = text.rfind(heading)
+    if start < 0 or len(text) <= _FINAL_ANSWER_LIMIT:
+        return _truncate(text, _FINAL_ANSWER_LIMIT)
+    footer = text[start:]
+    room = _FINAL_ANSWER_LIMIT - len(footer) - 2
+    if room < 20:
+        return _truncate(footer, _FINAL_ANSWER_LIMIT)
+    return _truncate(text[:start], room) + "\n\n" + footer
+
+
 def _run_section(run: Any, orders: list[Any]) -> dict[str, Any]:
     """单次运行的报告片段。
 
@@ -238,7 +256,9 @@ def _run_section(run: Any, orders: list[Any]) -> dict[str, Any]:
         "status": run["status"],
         "started_at": started_at.isoformat() if started_at else None,
         "finished_at": finished_at.isoformat() if finished_at else None,
-        "final_answer": _truncate(run["final_answer"], _FINAL_ANSWER_LIMIT),
+        "final_answer": _report_answer(run["final_answer"]),
+        "execution_report": (run["skill_payloads"] or {}).get("execution_report")
+        if isinstance(run["skill_payloads"], dict) else None,
         "trades": trades,
         "evidence": evidence,
         "omissions": omissions,

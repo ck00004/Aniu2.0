@@ -14,6 +14,8 @@ from skills.mx_core.client import (
     MXBusinessRejected,
     MXClient,
     MXResponseUnknown,
+    WriteNotSent,
+    dispatch_timeout,
 )
 from skills.mx_core.order_schema import (
     CANCELED_ORDER_STATUSES as _CANCELED_ORDER_STATUSES,
@@ -752,6 +754,9 @@ class MXExecutionService:
             return handler(
                 client=client, app_settings=app_settings, arguments=arguments
             )
+        except WriteNotSent as exc:
+            return {"ok": False, "tool_name": tool_name, "error": str(exc),
+                    "summary": "未发送", "blocked_not_sent": True, "write_attempts": 0}
         except Exception as exc:
             guidance = self._build_error_guidance(str(exc))
             return {
@@ -995,7 +1000,11 @@ class MXExecutionService:
         )
 
         try:
+            dispatch_timeout(trading=False)
             result = client.manage_self_select(query)
+        except WriteNotSent as exc:
+            self_select_intent_service.mark_failed(ss_intent.id, str(exc))
+            raise
         except Exception as exc:  # noqa: BLE001
             # 写请求异常分类（与交易 handler 同口径）：
             # 明确业务拒绝 → FAILED（解除阻塞允许重试）；
@@ -1286,6 +1295,7 @@ class MXExecutionService:
         )
 
         try:
+            dispatch_timeout(trading=True)
             result = client.trade(
                 action=action,
                 symbol=symbol,
@@ -1293,6 +1303,9 @@ class MXExecutionService:
                 price_type=price_type,
                 price=price,
             )
+        except WriteNotSent as exc:
+            trade_intent_service.mark_intent_failed(intent.id, str(exc))
+            raise
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             # 超时/传输中断时远端可能已接受委托（状态未知）：绝不自动
             # 重发。意图置为 UNKNOWN 阻塞同标的同方向的后续提交，直到
@@ -1398,11 +1411,15 @@ class MXExecutionService:
         )
 
         try:
+            dispatch_timeout(trading=True)
             result = client.cancel_order(
                 cancel_type=cancel_type,
                 order_id=order_id,
                 stock_code=stock_code,
             )
+        except WriteNotSent as exc:
+            trade_intent_service.mark_intent_failed(intent.id, str(exc))
+            raise
         except (httpx.TimeoutException, httpx.TransportError) as exc:
             trade_intent_service.mark_intent_unknown(
                 intent.id, f"撤单请求超时/传输中断：{exc}"

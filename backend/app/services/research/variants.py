@@ -24,8 +24,38 @@ FROZEN = {
 }
 
 
-def compare(db, run_id, snapshot, settings, options, variants):
+def frozen_inputs(snapshot, *, reviewed_only=False):
+    """Apply the same evidence cutoff to both arms. Legacy memory is unverified."""
     inputs = {k: v for k, v in snapshot.items() if k in FROZEN}
+    if "memory" in inputs:
+        inputs["memory"] = [
+            item for item in (inputs["memory"] or [])
+            if isinstance(item, dict) and item.get("trust_level") != "L4"
+            and (not reviewed_only or item.get("trust_level") == "L2")
+        ]
+    return inputs
+
+
+def compare_memory(inputs, baseline, reviewed):
+    def stances(note):
+        return {idea["symbol"]: idea["stance"] for idea in note.get("ideas", [])}
+
+    current, control = stances(baseline), stances(reviewed)
+    overview = inputs.get("overview") or {}
+    portfolio = inputs.get("portfolio") or {}
+    return dict(
+        as_of=inputs.get("as_of"), without_l3=reviewed,
+        unverified=sum(item.get("trust_level") != "L2" for item in inputs.get("memory", [])),
+        changes=[dict(symbol=code, with_l3=current.get(code), without_l3=control.get(code))
+                 for code in sorted(set(current) | set(control)) if current.get(code) != control.get(code)],
+        empty_account=(portfolio.get("position_count") == 0 if portfolio.get("positions_known") else None),
+        quotes=len(overview.get("quotes", [])), requested=overview.get("total"),
+        evidence_complete=overview.get("complete") is True and not inputs.get("missing"),
+    )
+
+
+def compare(db, run_id, snapshot, settings, options, variants):
+    inputs = frozen_inputs(snapshot)
     if not inputs.get("as_of") or not variants:
         return []
 

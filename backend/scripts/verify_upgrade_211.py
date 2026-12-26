@@ -26,7 +26,7 @@ def check(path: Path):
         return db.execute("PRAGMA user_version").fetchone()[0]
 
 
-def verify(source: Path, backup: Path):
+def verify(source: Path, backup: Path, *, verbose=True):
     source=source.resolve(strict=True); backup=backup.resolve()
     if not source.is_file() or source.stat().st_size == 0 or backup == source or backup.exists():
         raise ValueError("请指定现有的非空数据库及不存在的独立备份文件")
@@ -52,8 +52,9 @@ def verify(source: Path, backup: Path):
                        env=env,cwd=root,check=True)
         if check(candidate)!=20101:
             raise RuntimeError("验证副本未升级到 2.1.1")
-    print(f"备份已核对：{backup}\n原版本 {original_version}；复制数据库迁移验证 20101（2.1.1）通过。")
-    print("原数据库未迁移，未启动服务；实际升级须在确认所有旧实例停止后另行执行。")
+    print(f"备份已核对：{backup}\n原结构 {original_version}，复制数据库迁移验证 20101 通过。")
+    if verbose:
+        print("原数据库未迁移，未启动服务；实际升级须在确认所有旧实例停止后另行执行。")
     return backup
 
 

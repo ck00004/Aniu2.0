@@ -65,6 +65,9 @@ def extract_action_records(
             entry["status"] = (
                 "completed" if payload_key == "executed_action" else "planned"
             )
+            if payload_key == "executed_action":
+                for flag in ("verified", "noop"):
+                    entry[flag] = action_payload.get(flag) is True
             entry["query"] = str(action_payload.get("query") or "")
             entry["symbol"] = str(action_payload.get("query") or "")
         action_records.append(entry)
@@ -254,6 +257,7 @@ def execute_decision(
             emit=emit,
             cancel_event=cancel_event,
         )
+        blocked_write_drafts.extend(getattr(execution_result, "blocked", []))
         executed_actions = list(execution_result.executed_actions)
         execution_tool_calls = list(execution_result.execution_tool_calls)
         execution_summary = reconciler.summarize(

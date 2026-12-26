@@ -66,6 +66,7 @@ class Budget:
         self.snapshot_start = None
         self.prompt_limit = None
         self.snapshot_validator = None
+        self.market_validator = None
         self.lock = Lock()
         self.cost = self.calls = self.reserved = 0
         self.repetitions = {}
@@ -97,15 +98,14 @@ class Budget:
 
     def before_execution(self):
         self.check()
-        if (
-            self.snapshot_start is not None
-            and monotonic() - self.snapshot_start >= self.options.max_age
-        ):
-            self.stop = "研究快照超过有效期，需重新核验"
-            raise BudgetExceeded(self.stop)
+        # Revision verification may wait on SQLite. Recheck both clocks AFTER it.
         if self.snapshot_validator is not None and not self.snapshot_validator():
             self.stop = "后台资讯版本已改变，写操作需重新研究"
-            raise BudgetExceeded(self.stop)
+        if self.market_validator is not None:
+            self.stop = self.stop or self.market_validator()
+        if self.snapshot_start is not None and monotonic() - self.snapshot_start >= self.options.max_age:
+            self.stop = self.stop or "研究快照超过有效期，需重新核验"
+        self.check()
 
     def tool(self, name, args):
         import json
@@ -147,17 +147,20 @@ class Budget:
 
         body = kwargs["payload"]
         estimate = estimate_messages_tokens(body.get("messages", []))
+        message_tokens = estimate
         if body.get("tools"):
             estimate += estimate_text_tokens(
                 json.dumps(body["tools"], ensure_ascii=False)
             )
         with self.lock:
             self.check()
+            detail = (f"（消息 {message_tokens}，工具 {estimate-message_tokens}，已用 {self.cost}，"
+                      f"并发预留 {self.reserved}，总预算 {self.options.tokens}）")
             if role.get() == "strategy" and self.prompt_limit is not None and estimate > self.prompt_limit:
-                self.stop = "主模型单次请求超过目标上下文预算，未发送请求"
+                self.stop = f"主模型单次请求超过目标上下文预算 {self.prompt_limit}，未发送请求" + detail
                 raise BudgetExceeded(self.stop)
             if self.cost + self.reserved + estimate > self.options.tokens:
-                self.stop = "剩余 Token 预算不足以发送下一次请求"
+                self.stop = "剩余 Token 预算不足以发送下一次请求" + detail
                 raise BudgetExceeded(self.stop)
             self.reserved += estimate
             actor = role.get()
