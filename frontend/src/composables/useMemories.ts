@@ -26,6 +26,8 @@ export function useMemories() {
   const memoriesTotal = ref(0)
   const memoriesOffset = ref(0)
   const searchQuery = ref('')
+  const category = ref<'' | 'strategy' | 'execution'>('')
+  const evidence = ref<{ id: number, version: number, run: string, verdict: 'support' | 'counter', note: string } | null>(null)
   const searchDebounceTimer = ref<number | null>(null)
 
   // 编辑/新建
@@ -79,6 +81,7 @@ export function useMemories() {
     try {
       const payload = await api.listMemories({
         query: searchQuery.value.trim() || undefined,
+        ...(category.value && { category: category.value }),
         limit: PAGE_SIZE,
         offset: memoriesOffset.value,
       })
@@ -97,6 +100,7 @@ export function useMemories() {
     try {
       const payload = await api.listMemories({
         query: searchQuery.value.trim() || undefined,
+        ...(category.value && { category: category.value }),
         limit: PAGE_SIZE,
         offset: memoriesOffset.value,
       })
@@ -117,6 +121,36 @@ export function useMemories() {
       memoriesOffset.value = 0
       void loadMemories()
     }, 300)
+  }
+
+  function openEvidence(memory: MemoryItem): void {
+    resetMessages()
+    evidence.value = { id: memory.id, version: memory.version, run: '', verdict: 'support', note: '' }
+  }
+
+  async function saveEvidence(): Promise<void> {
+    const entry = evidence.value
+    if (!entry || saving.value) return
+    resetMessages()
+    if (!Number.isSafeInteger(Number(entry.run)) || Number(entry.run) <= 0 || !entry.note.trim()) {
+      errorMessage.value = '请填写有效运行编号及独立核验依据。'
+      return
+    }
+    saving.value = true
+    try {
+      const result = await api.recordMemoryEvidence(entry.id, {
+        expected_version: entry.version, run_id: Number(entry.run),
+        verdict: entry.verdict, note: entry.note.trim(),
+      })
+      const item = memories.value.find(m => m.id === entry.id && m.version === entry.version)
+      if (item) Object.assign(item, result)
+      evidence.value = null
+      noticeMessage.value = '已核对当前版本，同日计一次，反例优先。'
+    } catch (error) {
+      errorMessage.value = (error as Error).message
+    } finally {
+      saving.value = false
+    }
   }
 
   function openCreateEditor(): void {
@@ -385,6 +419,10 @@ export function useMemories() {
     memoriesTotal,
     memoriesOffset,
     searchQuery,
+    category,
+    evidence,
+    openEvidence,
+    saveEvidence,
     hasMoreMemories,
     editingMemory,
     draft,

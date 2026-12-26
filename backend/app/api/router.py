@@ -40,6 +40,7 @@ from app.schemas.aniu import (
     LoginResponse,
     MemoryActivityListRead,
     MemoryCreateRequest,
+    MemoryEvidenceRequest,
     MemoryDreamListRead,
     MemoryDreamRead,
     MemoryDreamRunResponse,
@@ -355,6 +356,7 @@ def run_events(
 
 @router.get("/memories", response_model=MemoryListRead)
 def list_memories(
+    category: Literal["strategy", "execution"] | None = None,
     query: str | None = Query(default=None, max_length=200),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
@@ -362,9 +364,24 @@ def list_memories(
     _user: str = Depends(get_current_user),
 ) -> MemoryListRead:
     payload = memory_service.list_memories(
-        db, query=query, limit=limit, offset=offset
+        db, category=category, query=query, limit=limit, offset=offset
     )
     return MemoryListRead(**payload)
+
+
+@router.post("/memories/{memory_id}/evidence")
+def record_memory_evidence(
+    memory_id: int,
+    payload: MemoryEvidenceRequest,
+    db: Session = Depends(get_db),
+    _user: str = Depends(get_current_user),
+):
+    try:
+        return memory_service.record_evidence(db, memory_id=memory_id, **payload.model_dump())
+    except MemoryVersionConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/memories", response_model=MemoryItemRead)
@@ -380,7 +397,7 @@ def create_memory(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return MemoryItemRead.model_validate(item, from_attributes=True)
+    return MemoryItemRead(**memory_service.describe(db, item))
 
 
 @router.put("/memories/{memory_id}", response_model=MemoryItemRead)
@@ -395,7 +412,7 @@ def update_memory(
             db,
             memory_id=memory_id,
             content=payload.content,
-            reason=payload.reason,
+            reason=(payload.reason or "") if "reason" in payload.model_fields_set else None,
             expected_version=payload.expected_version,
             trust_level=payload.trust_level,
             review_evidence=payload.review_evidence,
@@ -406,7 +423,7 @@ def update_memory(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return MemoryItemRead.model_validate(item, from_attributes=True)
+    return MemoryItemRead(**memory_service.describe(db, item))
 
 
 @router.delete("/memories/{memory_id}")

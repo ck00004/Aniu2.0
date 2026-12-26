@@ -541,7 +541,22 @@ class LoginResponse(BaseModel):
     token: str | None = None
 
 
+class MemoryEvidenceRequest(BaseModel):
+    run_id: int = Field(ge=1)
+    expected_version: int = Field(ge=1)
+    verdict: Literal["support", "counter"]
+    note: str = Field(min_length=1, max_length=500)
+
+
 class MemoryItemRead(BaseModel):
+    category: Literal["strategy", "execution"] = "strategy"
+    blocks: list[str] = Field(default_factory=list)
+    references: list[int] = Field(default_factory=list)
+    observation_date: str | None = None
+    proposal_date: str | None = None
+    excerpt: str | None = None
+    support_days: list[str] = Field(default_factory=list)
+    counter_days: list[str] = Field(default_factory=list)
     id: int
     content: str
     reason: str | None = None

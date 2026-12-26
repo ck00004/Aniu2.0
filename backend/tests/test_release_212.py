@@ -255,7 +255,7 @@ def test_warm_and_near_slot_are_distinct_without_shifting_task(api):
 
 
 def test_memory_comparison_same_frozen_inputs_and_no_writes(api, monkeypatch):
-    assert api.get("/health").json()["version"] == "2.1.2"
+    assert api.get("/health").json()["version"] == "2.1.3"
     with session_scope() as db:
         cfg = aniu_service.get_or_create_settings(db)
         cfg.llm_api_key, cfg.llm_base_url = "offline", "https://test.invalid"

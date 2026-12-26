@@ -34,7 +34,7 @@
           <div class="metric-card">
             <span class="meta-label">记忆条目</span>
             <strong class="memories-metric-value">{{ memoriesTotal }}</strong>
-            <span class="memories-metric-hint">可长期复用的交易经验</span>
+            <span class="memories-metric-hint">本次筛选含观察和隔离条目</span>
           </div>
           <div class="metric-card">
             <span class="meta-label">最近梦境</span>
@@ -65,6 +65,11 @@
         <!-- 记忆仓库 -->
         <div v-if="activeTab === 'items'" class="memories-section">
           <div class="memories-toolbar">
+            <select v-model="category" class="memory-filter" aria-label="记忆分类" @change="scheduleSearchReload">
+              <option value="">全部记忆</option>
+              <option value="strategy">策略经验</option>
+              <option value="execution">执行记录</option>
+            </select>
             <input
               v-model="searchQuery"
               class="memories-search-input"
@@ -77,6 +82,7 @@
             </button>
           </div>
 
+          <p class="memories-item-reason">新增和修改的记忆按上海日期观察至次日。执行记录只用于核查。梦境提案需人工编辑确认后再观察。阅读次数不计入验证。</p>
           <div v-if="memories.length === 0 && !loading" class="memories-empty">
             {{ searchQuery ? '没有匹配的记忆。' : '还没有记忆。运行任务时模型会自动沉淀经验，也可以手动新建。' }}
           </div>
@@ -84,16 +90,32 @@
           <ul v-else class="memories-list">
             <li v-for="memory in memories" :key="memory.id" class="memories-item">
               <div class="memories-item-main">
+                <div class="memories-item-meta">
+                  <span class="status-chip tone-soft">#{{ memory.id }} · {{ memory.category === 'execution' ? '执行记录' : '策略经验' }}</span>
+                  <span v-if="memory.proposal_date" class="status-chip tone-info">梦境提案 {{ memory.proposal_date }}</span>
+                  <span v-if="memory.category !== 'execution'" class="status-chip" :class="memory.blocks?.length ? 'tone-soft' : 'tone-success'">
+                    {{ memory.excerpt ? '仅保留边界' : memory.blocks?.length ? '已隔离' : '可供研究' }}
+                  </span>
+                </div>
+                <p v-if="memory.blocks?.length" class="memories-item-reason">{{ memory.blocks.join(' · ') }}</p>
+                <p v-if="memory.references?.length" class="memories-item-reason">关联记忆 #{{ memory.references.join('、#') }}</p>
+                <p v-if="memory.excerpt" class="memories-item-reason">研究可见片段 · {{ memory.excerpt }}</p>
                 <p class="memories-item-content">{{ memory.content }}</p>
                 <p v-if="memory.reason" class="memories-item-reason">{{ memory.reason }}</p>
                 <p v-if="memory.review_evidence" class="memories-item-reason">复核依据：{{ memory.review_evidence }}</p>
                 <div class="memories-item-meta">
                   <span class="status-chip tone-soft">v{{ memory.version }}</span>
+                  <span v-if="memory.category !== 'execution'" class="memories-item-time" :title="reviewDates(memory)">
+                    人工验证 · 支持 {{ memory.support_days?.length ?? 0 }} 日 / 反例 {{ memory.counter_days?.length ?? 0 }} 日
+                  </span>
                   <span class="status-chip tone-soft">{{ memory.trust_level ?? 'L3' }} {{ memory.trust_level === 'L2' ? '人工复核' : memory.trust_level === 'L4' ? '失效' : '未验证' }}</span>
                   <span class="memories-item-time">更新于 {{ formatMemoryTime(memory.updated_at) }}</span>
                 </div>
               </div>
               <div class="memories-item-actions">
+                <button v-if="memory.category === 'strategy' && !memory.blocks?.length" class="button ghost small" type="button" @click="openEvidence(memory)">
+                  登记验证
+                </button>
                 <button class="button ghost small" type="button" @click="openEditEditor(memory)">
                   编辑
                 </button>
@@ -105,6 +127,18 @@
                   删除
                 </button>
               </div>
+              <form v-if="evidence && evidence.id === memory.id" class="memory-evidence" @submit.prevent="saveEvidence">
+                <p>核验 v{{ evidence.version }} · 仅接受已收盘交易日的已完成交易任务，研究快照须包含本版本。同日反例优先。</p>
+                <p>{{ reviewDates(memory) }}</p>
+                <input v-model="evidence.run" aria-label="运行编号" class="memory-filter" placeholder="运行编号" inputmode="numeric" required />
+                <select v-model="evidence.verdict" class="memory-filter" aria-label="核验结论">
+                  <option value="support">支持</option>
+                  <option value="counter">反例</option>
+                </select>
+                <textarea v-model="evidence.note" class="memory-filter" aria-label="独立核验依据" maxlength="500" placeholder="实际观察、证据及适用边界" required />
+                <button type="submit" class="button primary small" :disabled="saving">保存核验</button>
+                <button type="button" class="button ghost small" :disabled="saving" @click="evidence = null">取消</button>
+              </form>
             </li>
           </ul>
 
@@ -224,6 +258,9 @@
                   命中 {{ activity.result_count ?? 0 }} 条
                 </template>
                 <template v-else>
+                  <template v-if="['support', 'counter'].includes(activity.action) && activity.keywords">
+                    v{{ activity.keywords[0] }} · {{ activity.keywords[1] }} · 运行 #{{ activity.keywords[2] }} · {{ activity.keywords[3] }} ·
+                  </template>
                   记忆 #{{ activity.memory_id ?? '--' }}
                 </template>
               </span>
@@ -321,6 +358,10 @@ const {
   memories,
   memoriesTotal,
   searchQuery,
+  category,
+  evidence,
+  openEvidence,
+  saveEvidence,
   hasMoreMemories,
   editingMemory,
   draft,
@@ -392,9 +433,16 @@ function dreamSummary(dream: MemoryDream): string {
   return text.length > 80 ? `${text.slice(0, 80)}…` : text
 }
 
+function reviewDates(memory: MemoryItem): string {
+  return `支持日 ${memory.support_days?.join('、') || '暂无'} · 反例日 ${memory.counter_days?.join('、') || '暂无'}`
+}
+
 function activityText(action: string): string {
   const mapping: Record<string, string> = {
     read: '读取',
+    support: '验证支持',
+    counter: '登记反例',
+    dream_proposal: '梦境提案',
     create: '新建',
     update: '更新',
     delete: '删除',
@@ -453,3 +501,29 @@ onMounted(() => {
   void loadAll()
 })
 </script>
+
+<style scoped>
+.memory-filter {
+  max-width: 100%;
+  min-width: 0;
+  color: var(--text);
+  background: var(--panel, #131f34);
+  padding: 10px 12px;
+  border: 1px solid rgba(145, 170, 214, 0.28);
+  border-radius: 10px;
+}
+@media (min-width: 721px) {
+  .memories-item:has(.memory-evidence) { flex-wrap: wrap; }
+}
+.memory-evidence {
+  grid-column: 1 / -1;
+  flex: 1 1 100%;
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  font-size: 13px;
+}
+.memory-evidence p { flex: 1 1 100%; margin: 0; color: var(--muted); }
+.memory-evidence textarea { flex: 1 1 250px; font: inherit; }
+</style>

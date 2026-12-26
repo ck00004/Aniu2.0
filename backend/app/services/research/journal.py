@@ -9,6 +9,7 @@ import re
 from sqlalchemy import select
 from app.db.models import ResearchRecord, TradeIntent
 from .analysis import performance
+from app.services.memory_policy import compact, safe_snapshot
 
 DIMENSIONS = (
     "strategy",
@@ -220,6 +221,8 @@ def attribution(db, fee=0, slippage=0, limit=100):
 def rank_memory(items, codes, now):
     ranked = []
     for item in items:
+        if not safe_snapshot(item):
+            continue
         text = item["content"]
         tags = re.findall(r"[【\[]([^】\]]{1,12})[】\]]", text)
         symbols = [c for c in codes if c in text]
@@ -252,7 +255,10 @@ def rank_memory(items, codes, now):
             score *= 1.5
         ranked.append(
             dict(
-                id=item["id"], content=text[:350], kind=category, trust_level=level, weight=round(score, 3)
+                id=item["id"], content=compact(text), kind=category, trust_level=level,
+                weight=round(score, 3),
+                **{k: item[k] for k in ("version", "digest", "excerpt_only", "category", "support_days", "counter_days")
+                   if k in item},
             )
         )
     return sorted(ranked, key=lambda r: r["weight"], reverse=True)[:8]

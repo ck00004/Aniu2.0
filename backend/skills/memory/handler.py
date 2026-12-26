@@ -66,15 +66,15 @@ class Skill(BaseSkill):
             "function": {
                 "name": "memory_write",
                 "description": (
-                    "写入长期交易记忆：create 新建、update 更新、delete 软删除。"
-                    "更新和删除必须带最近读取到的 expected_version，版本冲突时重新读取后再操作。"
+                    "仅 create 独立观察。写明适用条件、反例与失效边界，禁止新增交易规则或自证。"
+                    "新观察当日不用于研判。已有记忆由用户管理。"
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["create", "update", "delete"],
+                            "enum": ["create"],
                             "description": "写入动作",
                         },
                         "memory_id": {
@@ -103,12 +103,13 @@ class Skill(BaseSkill):
     def do_memory_read(
         self, arguments: dict[str, Any], context: dict[str, Any]
     ) -> dict[str, Any]:
-        del context
         keywords = arguments.get("keywords")
         if isinstance(keywords, str):
             keywords = [keywords]
         return memory_service.search_for_agent(
             keywords=keywords,
+            # Context-free inventory calls have no trading task. Return a masked preview.
+            purpose="decision" if context.get("run_type") else "dream",
             match_mode=str(arguments.get("match_mode") or "any"),
             limit=_clamp_int(
                 arguments.get("limit"), default=5, minimum=1, maximum=10
@@ -118,9 +119,9 @@ class Skill(BaseSkill):
     def do_memory_write(
         self, arguments: dict[str, Any], context: dict[str, Any]
     ) -> dict[str, Any]:
-        del context
         return memory_service.write_for_agent(
             action=str(arguments.get("action") or ""),
+            live=True,
             memory_id=_optional_int(arguments.get("memory_id")),
             content=arguments.get("content"),
             reason=arguments.get("reason"),

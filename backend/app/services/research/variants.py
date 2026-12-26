@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from app.db.models import ShadowRecord
+from app.services.memory_policy import safe_snapshot
 from .budget import Budget, scope
 from .team import opinion
 
@@ -30,7 +31,7 @@ def frozen_inputs(snapshot, *, reviewed_only=False):
     if "memory" in inputs:
         inputs["memory"] = [
             item for item in (inputs["memory"] or [])
-            if isinstance(item, dict) and item.get("trust_level") != "L4"
+            if safe_snapshot(item)
             and (not reviewed_only or item.get("trust_level") == "L2")
         ]
     return inputs

@@ -408,7 +408,18 @@ export interface SkillInfo {
   published_at: string | null
 }
 
-export interface MemoryItem {
+export interface MemoryReview {
+  category?: 'strategy' | 'execution'
+  blocks?: string[]
+  references?: number[]
+  observation_date?: string
+  proposal_date?: string | null
+  support_days?: string[]
+  counter_days?: string[]
+  excerpt?: string | null
+}
+
+export interface MemoryItem extends MemoryReview {
   id: number
   content: string
   reason: string | null

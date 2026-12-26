@@ -3300,3 +3300,17 @@ textarea {
   font-size: 12.5px;
   line-height: 1.5;
 }
+@media (max-width: 1079px) {
+  body:has(.memories-panel) { min-width: 0; }
+  .workspace:has(.memories-panel) .bar-inner { height: auto; flex-wrap: wrap; gap: 8px; padding-top: 10px; }
+  .workspace:has(.memories-panel) nav { order: 3; width: 100%; height: 44px; overflow-x: auto; }
+  .memories-panel { min-width: 0; }
+  .memories-panel .panel-head, .memories-item-actions { flex-wrap: wrap; }
+}
+@media (max-width: 720px) {
+  .memories-panel .memory-evidence { flex-basis: auto; width: 100%; min-width: 0; }
+  .memories-panel .memory-filter { width: 100%; }
+  .memories-panel .memories-item { padding: 14px; }
+  .memories-panel .memories-tab-button { padding: 8px 10px; }
+  .memories-panel .memories-item-main { width: 100%; }
+}

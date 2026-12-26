@@ -716,7 +716,8 @@ class Team:
     def retrieve(self, codes):
         if self.options.memory:
             result = memory_service.search_for_agent(
-                keywords=codes[:8] + ["【策略】", "【市场】", "【错误】", "【短期】"],
+                keywords=codes[:8] + ["【策略】", "【市场】", "【错误】", "【短期】", "[策略:", "[策略："],
+                purpose="decision",
                 limit=40,
             )
             self.snapshot["memory"] = journal.rank_memory(

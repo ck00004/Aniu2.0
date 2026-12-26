@@ -361,11 +361,18 @@ export const api = {
       { method: 'POST' },
     )
   },
-  listMemories(options: { query?: string, limit?: number, offset?: number } = {}) {
+  recordMemoryEvidence(memoryId: number, payload: {
+    expected_version: number, run_id: number, verdict: 'support' | 'counter', note: string
+  }) {
+    return request<import('../types.ts').MemoryReview>(
+      `${API_PREFIX}/memories/${memoryId}/evidence`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    )
+  },
+  listMemories(options: { query?: string, category?: 'strategy' | 'execution', limit?: number, offset?: number } = {}) {
     const params = new URLSearchParams()
-    if (options.query) {
-      params.set('query', options.query)
-    }
+    if (options.query) params.set('query', options.query)
+    if (options.category) params.set('category', options.category)
     params.set('limit', String(options.limit ?? 20))
     params.set('offset', String(options.offset ?? 0))
     return request<MemoryListPayload>(
