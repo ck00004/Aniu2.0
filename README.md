@@ -147,6 +147,33 @@ npm run dev
 
 访问 [http://localhost:3003](http://localhost:3003)。Vite 将 API 和健康检查代理到 8000 端口。使用单个后端实例，避免并发调度。
 
+### 局域网启动（Linux，已有 2.1 数据库）
+
+使用 [start-aniu-lan.sh](start-aniu-lan.sh) 在一个 GNU Screen 会话中运行三个窗口。前端使用 Vite preview 提供构建后的页面，适用于可信局域网内的预览。仅向可信设备放行 TCP 3003。HTTP 未加密，请勿映射到公网。
+
+| 窗口 | 服务 | 监听地址 |
+| --- | --- | --- |
+| 0 | marketd | `127.0.0.1:18766` |
+| 1 | backend | `127.0.0.1:8000` |
+| 2 | frontend | `0.0.0.0:3003` |
+
+先准备上述 Python 虚拟环境、`backend/.env` 登录密码、Go 1.27+、Node.js 和 npm。网关和后端共用 `ANIU_GOTDX_TOKEN`。先完成所需的数据迁移和校验，再停掉其他后端及容器，核对运行中的任务与委托。后端启动时会恢复数据库中已启用的定时任务。端口检查无法发现所有其他实例。
+
+在项目根目录执行。脚本默认读取 `backend/data/aniu21-private.sqlite3`，也可以通过环境变量 `SQLITE_DB_PATH` 指定已有数据库的绝对路径。请在每次启动或重启时使用同一个路径。
+
+```bash
+# Debian / Ubuntu 按需安装
+sudo apt-get install -y screen iproute2 util-linux
+./start-aniu-lan.sh --check
+./start-aniu-lan.sh --start
+./start-aniu-lan.sh --status
+screen -r aniu21
+```
+
+在另一台设备访问 `http://服务器内网IP:3003`。页面通过同源的 `/api` 和 `/health` 访问后端。按 `Ctrl+A` 后按 `0`、`1` 或 `2` 切换窗口，按 `Ctrl+A` 后按 `D` 离开并保持运行。
+
+不带参数时仅预检。预检会读取本地配置、交易开关和已启用任务数，不验证私有提示词。启动会编译网关，按需执行 `npm ci` 并重新构建前端，检查服务健康和匿名访问限制。网关健康检查不验证上游行情。若启动中途失败，先用 `--status` 和 `screen -ls` 检查，已启动的窗口可能仍在运行。等待任务结束后用 `./start-aniu-lan.sh --stop` 停止，或用 `./start-aniu-lan.sh --restart` 重启。
+
 ### 回归测试
 
 从项目根目录执行。使用测试配置，后端禁止外部网络访问，数据库升级测试仅使用临时文件。

@@ -16,13 +16,18 @@ export default defineConfig({
     allowedHosts: true,
     proxy: {
       '/api': {
-        target: 'http://localhost:8000',
+        target: 'http://127.0.0.1:8000',
         changeOrigin: true,
       },
       '/health': {
-        target: 'http://localhost:8000',
+        target: 'http://127.0.0.1:8000',
         changeOrigin: true,
       },
     },
+  },
+  // The LAN launcher serves dist/ and inherits the same-origin API proxies.
+  preview: {
+    allowedHosts: [],
+    cors: false,
   },
 })
