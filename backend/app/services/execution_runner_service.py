@@ -52,21 +52,13 @@ class ExecutionRunnerService:
             existing = db.scalars(
                 select(StrategyRunAction).where(StrategyRunAction.run_id == run_id)
             ).all()
+            if planned_actions and any(str(action.status or "planned") != "planned" for action in existing):
+                # Previously sent/attempted records are immutable. Inserting a new
+                # plan beside them would allow an accidental same-run replay.
+                raise RuntimeError("本轮已存在执行记录，不得替换计划或重放写操作；请先核对持久化状态")
             for action in existing:
-                # 已发送（executing）或已出结果（completed/failed*）的动作
-                # 是审计记录，不得被新计划覆盖删除（2026-10 外部审计补丁 D：
-                # 删除后无法追溯真实发送过什么委托）。只允许替换仍处于
-                # planned 状态、尚未发送的动作。
-                if str(action.status or "planned") != "planned":
-                    logger.warning(
-                        "replace_plan kept non-planned action %s (status=%s) "
-                        "for run %s: sent actions are immutable audit records",
-                        action.id,
-                        action.status,
-                        run_id,
-                    )
-                    continue
-                db.delete(action)
+                if str(action.status or "planned") == "planned":
+                    db.delete(action)
 
             for item in planned_actions:
                 db.add(
@@ -95,6 +87,9 @@ class ExecutionRunnerService:
         cancel_event: Any = None,
     ) -> ExecutionRunSummary:
         _emit = emit if callable(emit) else (lambda *_a, **_kw: None)
+        if self._has_ambiguous_run(run_id):
+            counts, unresolved, error = self._summarize_actions(run_id)
+            return ExecutionRunSummary([], [], counts, unresolved, error or "本轮存在未确认写请求，仅允许对账，不得重放")
         action_ids = self._list_action_ids(run_id)
         executed_actions: list[dict[str, Any]] = []
         execution_tool_calls: list[dict[str, Any]] = []
@@ -102,6 +97,8 @@ class ExecutionRunnerService:
         for action_id in action_ids:
             # 每个动作执行前检查中止：中止请求优先于后续真实交易。
             if cancel_event is not None and cancel_event.is_set():
+                break
+            if self._has_ambiguous_run(run_id):
                 break
             action_snapshot = self._get_action(action_id)
             if action_snapshot is None:
@@ -206,6 +203,17 @@ class ExecutionRunnerService:
             unresolved_count=unresolved_count,
             error_message=error_message,
         )
+
+    @staticmethod
+    def _has_ambiguous_run(run_id: int) -> bool:
+        from app.db.models import TradeIntent, SelfSelectIntent
+        with session_scope() as db:
+            if db.scalar(select(StrategyRunAction.id).where(
+                    StrategyRunAction.run_id == run_id, StrategyRunAction.status == "executing").limit(1)) is not None:
+                return True
+            return any(db.scalar(select(model.id).where(model.run_id == run_id,
+                model.status.in_(("executing", "unknown"))).limit(1)) is not None
+                for model in (TradeIntent, SelfSelectIntent))
 
     def _list_action_ids(self, run_id: int) -> list[int]:
         with session_scope() as db:

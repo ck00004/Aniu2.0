@@ -43,7 +43,7 @@ export interface BackendExecutionReportViewModel {
   cancels: Array<{ orderId: string, stockCode: string | null, statusText: string, tone: ActionTone }>
   selfSelects: Array<{ query: string, statusText: string, tone: ActionTone }>
   notCalledClaims: Array<{ action: string, target: string }>
-  blockedActions: Array<{ toolName: string, actionType: string, reason: string }>
+  blockedActions: Array<{ toolName: string, actionType: string, reason: string, target?:string, writeAttempts?:number }>
   unresolvedActions: Array<{ symbol: string, action: string, quantity: number, reason: string }>
   unresolvedCount: number
   missingRequiredTools: string[]

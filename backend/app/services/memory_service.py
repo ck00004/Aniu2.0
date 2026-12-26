@@ -47,11 +47,33 @@ def _normalize_keywords(keywords: Any) -> list[str]:
     return normalized
 
 
+MEMORY_POLICY = "L0 系统硬风控、L1 用户明确配置策略优先；L2 人工复核经验仅辅助，L3 未验证观察仅供研究，L4 失效不采纳。记忆不构成强制交易规则，条件须用本轮证据核验，数据不足不能视为条件不满足，零交易也不能单独证明判断正确。"
+
+
+def _trust_level(item):
+    value = getattr(item, "trust_level", None)
+    return value if value in {"L2", "L3", "L4"} else "L3"
+
+
+def _review(level, evidence):
+    level = level or "L3"
+    evidence = str(evidence or "").strip() or None
+    if level not in {"L2", "L3", "L4"}:
+        raise ValueError("记忆等级仅允许 L2/L3/L4；L0/L1 来自风控和用户配置，不是记忆条目。")
+    if level in {"L2", "L4"} and not evidence:
+        raise ValueError("人工复核或标记失效必须填写独立证据或反例。")
+    if evidence and len(evidence) > 1000:
+        raise ValueError("复核依据过长（上限 1000 字符）。")
+    return level, evidence if level != "L3" else None
+
+
 def _item_to_dict(item: MemoryItem) -> dict[str, Any]:
     return {
         "id": item.id,
         "content": item.content,
         "reason": item.reason,
+        "trust_level": _trust_level(item),
+        "review_evidence": getattr(item, "review_evidence", None),
         "version": int(item.version or 1),
         "created_at": item.created_at.isoformat() if item.created_at else None,
         "updated_at": item.updated_at.isoformat() if item.updated_at else None,
@@ -91,7 +113,7 @@ class MemoryService:
         """按关键词检索记忆并记录读取活动（Agent 的 memory_read 工具）。"""
         normalized = _normalize_keywords(keywords)
         if not normalized:
-            return {"ok": True, "items": [], "result_count": 0, "keywords": []}
+            return {"ok": True, "items": [], "result_count": 0, "keywords": [], "memory_policy": MEMORY_POLICY}
 
         mode = "all" if str(match_mode or "").strip().lower() == "all" else "any"
         normalized_limit = max(1, min(int(limit or _DEFAULT_LIMIT), _MAX_LIMIT))
@@ -112,6 +134,7 @@ class MemoryService:
             stmt = (
                 select(MemoryItem)
                 .where(MemoryItem.deleted_at.is_(None))
+                .where(MemoryItem.trust_level != "L4")
                 .where(combined)
                 .order_by(MemoryItem.updated_at.desc())
                 .limit(normalized_limit)
@@ -131,6 +154,7 @@ class MemoryService:
                 "result_count": len(matched),
                 "keywords": normalized,
                 "match_mode": mode,
+                "memory_policy": MEMORY_POLICY,
             }
 
     def write_for_agent(
@@ -163,6 +187,9 @@ class MemoryService:
                         "ok": False,
                         "error": "update/delete 必须提供 memory_id。",
                     }
+                current = db.get(MemoryItem, memory_id)
+                if current is not None and _trust_level(current) != "L3":
+                    return {"ok": False, "error": "已人工复核/失效的记忆只能由用户管理，模型不得修改等级或删除。"}
                 if normalized_action == "update":
                     item = self.update_memory(
                         db,
@@ -191,15 +218,19 @@ class MemoryService:
     # ------------------------------------------------------------------
 
     def create_memory(
-        self, db: Any, *, content: str, reason: str | None = None
+        self, db: Any, *, content: str, reason: str | None = None,
+        trust_level: str = "L3", review_evidence: str | None = None,
     ) -> MemoryItem:
         normalized_content = str(content or "").strip()
         if not normalized_content:
             raise ValueError("记忆内容不能为空。")
         if len(normalized_content) > 2000:
             raise ValueError("记忆内容过长（上限 2000 字符）。")
+        level, evidence = _review(trust_level, review_evidence)
         item = MemoryItem(
             content=normalized_content,
+            trust_level=level,
+            review_evidence=evidence,
             reason=str(reason or "").strip() or None,
             version=1,
         )
@@ -218,6 +249,8 @@ class MemoryService:
         content: str | None = None,
         reason: str | None = None,
         expected_version: int | None = None,
+        trust_level: str | None = None,
+        review_evidence: str | None = None,
     ) -> MemoryItem:
         item = db.get(MemoryItem, memory_id)
         if item is None or item.deleted_at is not None:
@@ -228,6 +261,13 @@ class MemoryService:
                 f"记忆 {memory_id} 版本冲突：当前版本 {current_version}，"
                 f"请求携带 expected_version={expected_version}。请重新读取后重试。"
             )
+        content_changed = content is not None and str(content).strip() != item.content
+        reason_changed = reason is not None and (str(reason).strip() or None) != item.reason
+        if trust_level is not None or review_evidence is not None:
+            level, evidence = _review(trust_level or _trust_level(item), review_evidence)
+            item.trust_level, item.review_evidence = level, evidence
+        elif content_changed or reason_changed:
+            item.trust_level, item.review_evidence = "L3", None
         if content is not None:
             normalized_content = str(content or "").strip()
             if not normalized_content:

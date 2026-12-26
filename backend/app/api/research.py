@@ -21,6 +21,7 @@ from app.db.models import (
     NewsEvent,
     ResearchConfig,
     ResearchRecord,
+    NewsPreparationRecord,
     ShadowRecord,
     StrategyRun,
     TradeIntent,
@@ -140,6 +141,9 @@ def research(before: int | None = None, db: Session = Depends(get_db)):
     return dict(
         options=options_for(db),
         live=live_reports(),
+        news_preparations=[dict(id=row.id, started_at=_assume_utc(row.started_at), finished_at=_assume_utc(row.finished_at),
+            status=row.status, usage=row.usage, source_status=row.source_status)
+            for row in db.scalars(select(NewsPreparationRecord).order_by(NewsPreparationRecord.id.desc()).limit(20)).all()],
         before=rows[49]["run_id"] if len(rows) > 50 else None,
         runs=[{**r, "started_at": _assume_utc(r["started_at"])} for r in rows[:50]],
     )

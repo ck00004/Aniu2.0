@@ -26,6 +26,13 @@
         <span class="rd-muted">已返回　{{Object.keys(u.stages).map(label).join(' / ') || '等待响应'}}</span>
       </div>
     </div>
+    <details v-if="desk?.news_preparations?.length" class="rd-surface">
+      <summary>独立后台资讯准备 · 最近 {{desk.news_preparations.length}} 批（不重复计入交易任务）</summary>
+      <table><thead><tr><th>批次</th><th>开始</th><th>状态</th><th>Jin10</th><th>CLS</th><th>Token（缺回执为估算）</th></tr></thead>
+      <tbody><tr v-for="batch in desk.news_preparations" :key="batch.id"><td>#{{batch.id}}</td><td>{{formatTime(batch.started_at)}}</td>
+        <td>{{batch.status}}</td><td>{{batch.source_status.jin10 ?? '—'}}</td><td>{{batch.source_status.cls ?? '—'}}</td>
+        <td>{{batch.usage.tokens == null ? '未确认' : batch.usage.tokens.toLocaleString()}}</td></tr></tbody></table>
+    </details>
     <EventFeed v-if="tab==='events'" ref="feed"/>
     <JournalView v-else-if="tab==='journal'" />
     <MarketBoard v-else-if="tab==='quotes'" />
@@ -53,6 +60,12 @@
             <small>预算 {{d.options.tokens.toLocaleString()}} · {{Object.values(d.usage.stages).some(m=>m.estimated)?'含估算':'按回执统计'}}</small></div>
           <div>研究与决策工具<b>{{d.usage.tools}} <em>次</em></b><small>上限 {{d.options.tools}} 次</small></div>
         </div>
+        <section v-if="d.market_data_state || d.news_preparation" class="rd-surface">
+          <h2>研究资料与写入资格</h2>
+          <p v-if="d.market_data_state">行情采集 {{d.market_data_state.acquisition}} · 覆盖 {{d.market_data_state.coverage_complete?'完整':'不完整'}} · 时效 {{d.market_data_state.fresh?'有效':'缺失/过期'}} · 历史研究 {{d.market_data_state.historical_research_allowed?'有闭盘证据':'无已核验历史快照'}} · 行情写入资格 {{d.market_data_state.write_eligible_market?'通过行情项（其他门禁仍需验证）':'未通过'}}</p>
+          <p v-if="d.news_preparation">后台资讯批次 {{d.news_preparation.preparation_id ?? '—'}} · {{d.news_preparation.background_snapshot_state}} · {{d.news_preparation.write_eligible?'通过资讯项':'未确认写入资格'}}</p>
+          <p v-if="d.research_degraded?.length" class="rd-warn">研究降级：{{d.research_degraded.join('、')}}</p>
+        </section>
         <section class="rd-surface">
           <div class="rd-row"><h2>研究意见</h2><span class="rd-muted">各角色独立读取同一快照，只有主决策可以生成执行草案。</span>
             <button class="control rd-right" @click="tab='study'">查看依据 <ArrowUpRight :size="14"/></button>

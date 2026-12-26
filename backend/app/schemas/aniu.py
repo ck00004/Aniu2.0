@@ -170,6 +170,7 @@ class ScheduleRead(ScheduleBase):
     last_run_at: datetime | None = None
     next_run_at: datetime | None = None
     retry_after_at: datetime | None = None
+    retry_deadline_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -544,6 +545,8 @@ class MemoryItemRead(BaseModel):
     id: int
     content: str
     reason: str | None = None
+    trust_level: Literal["L2", "L3", "L4"] = "L3"
+    review_evidence: str | None = None
     version: int
     created_at: datetime
     updated_at: datetime
@@ -557,11 +560,15 @@ class MemoryListRead(BaseModel):
 class MemoryCreateRequest(BaseModel):
     content: str = Field(min_length=1, max_length=2000)
     reason: str | None = Field(default=None, max_length=1000)
+    trust_level: Literal["L2", "L3", "L4"] = "L3"
+    review_evidence: str | None = Field(default=None, max_length=1000)
 
 
 class MemoryUpdateRequest(BaseModel):
     content: str | None = Field(default=None, min_length=1, max_length=2000)
     reason: str | None = Field(default=None, max_length=1000)
+    trust_level: Literal["L2", "L3", "L4"] | None = None
+    review_evidence: str | None = Field(default=None, max_length=1000)
     expected_version: int = Field(ge=1)
 
 

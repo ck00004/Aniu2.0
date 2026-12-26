@@ -346,6 +346,66 @@ func (g *gateway) minuteSeries(ctx context.Context, m uint8, code string, a, b, 
 		"minute_path": path, "as_of": asOf.Format(time.RFC3339), "clock_source": source, "quarantined": quarantined, "rows": data}, nil
 }
 
+// closedSessionVWAP is not exchange cumulative VWAP. It is the weighted
+// mean across ALL completed regular-session end-labelled minutes through asOf.
+// Reject ambiguous nonzero opening-boundary rows, missing minutes, or invalid units.
+func closedSessionVWAP(rows []obj, asOf time.Time) obj {
+	day := asOf.Format(time.DateOnly)
+	expected := map[string]bool{}
+	for _, opening := range []string{"09:30:00", "13:00:00"} {
+		start, err := time.ParseInLocation(time.DateTime, day+" "+opening, shanghai)
+		if err != nil {
+			return nil
+		}
+		for i := 1; i <= 120; i++ {
+			label := start.Add(time.Duration(i) * time.Minute)
+			if !label.After(asOf) {
+				expected[label.Format(time.DateTime)] = true
+			}
+		}
+	}
+	if len(expected) == 0 {
+		return nil
+	}
+	count := len(expected)
+	var volume uint64
+	var amount float64
+	for _, row := range rows {
+		label, ok := row["time"].(string)
+		if !ok || !strings.HasPrefix(label, day+" ") {
+			return nil
+		}
+		if row["is_closed"] != true {
+			continue
+		}
+		v, vok := row["volume"].(uint64)
+		a, aok := row["amount"].(float64)
+		if !vok || !aok || !isFiniteAmount(a) || (v == 0) != (a == 0) {
+			return nil
+		}
+		if !expected[label] {
+			if (label == day+" 09:30:00" || label == day+" 13:00:00") && v == 0 {
+				continue
+			}
+			return nil
+		}
+		delete(expected, label)
+		if v > 1e12 || volume > ^uint64(0)-v {
+			return nil
+		}
+		volume += v
+		amount += a
+	}
+	if len(expected) != 0 || volume == 0 || !isFiniteAmount(amount) || !price(amount/float64(volume)) {
+		return nil
+	}
+	return obj{"scope": "closed_regular_session_minutes", "as_of": asOf.Format(time.RFC3339),
+		"closed_minutes": count, "expected_minutes": count, "volume_shares": volume, "amount_yuan": amount,
+		"price": amount / float64(volume)}
+}
+
+func isFiniteAmount(a float64) bool { return !math.IsNaN(a) && !math.IsInf(a, 0) && a >= 0 }
+
 // Optional live context reuses verified batch quotes and the existing four slots.
 // A failed minute request is independent of quote coverage.
 func (g *gateway) attachMinutes(ctx context.Context, overview obj) {
@@ -371,6 +431,13 @@ func (g *gateway) attachMinutes(ctx context.Context, overview obj) {
 				return
 			}
 			rows := doc["rows"].([]obj)
+			// Compute only from the complete validated closed regular-session
+			// minute set; never infer a day VWAP from the three-bar wire sample.
+			if ref, err := time.Parse(time.RFC3339, doc["as_of"].(string)); err == nil && doc["quarantined"] == 0 {
+				if metric := closedSessionVWAP(rows, ref.In(shanghai)); metric != nil {
+					doc["closed_session_vwap"] = metric
+				}
+			}
 			// At most two unclosed bars plus the latest closed bar.
 			doc["rows"] = rows[max(0, len(rows)-3):]
 			item["minutes"] = doc

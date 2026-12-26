@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.services.runs.actions import planned_action_dedupe_key
+
 
 def build_execution_report_payload(
     *,
@@ -80,6 +82,25 @@ def build_execution_report_payload(
         if isinstance(item, dict)
     ]
 
+    # Preserve the former UI fields. The executor was never called for these
+    # drafts, which is different from a lost response after a send.
+    blocked_payloads = [
+        item["planned_action"] for item in blocked_write_drafts
+        if isinstance(item, dict) and isinstance(item.get("planned_action"), dict)
+    ]
+    blocked_keys = {planned_action_dedupe_key(item) for item in blocked_payloads}
+    blocked_not_sent = [
+        {
+            "action": str(item.get("action") or "").upper(),
+            "symbol": str(item.get("symbol") or item.get("stock_code") or ""),
+            "query": item.get("query"),
+            "order_id": item.get("order_id"),
+            "quantity": item.get("quantity"),
+            "status": "BLOCKED_NOT_SENT",
+            "write_attempts": 0,
+        }
+        for item in blocked_payloads
+    ]
     unresolved_count = int((execution_summary or {}).get("unresolved_count") or 0)
     missing_tools = [
         str(item) for item in (decision.get("missing_required_tools") or [])
@@ -115,7 +136,7 @@ def build_execution_report_payload(
             action_name,
             int(item.get("quantity") or 0),
         )
-        if key in executed_keys:
+        if key in executed_keys or planned_action_dedupe_key(item) in blocked_keys:
             continue
         unresolved_actions.append(
             {
@@ -168,6 +189,7 @@ def build_execution_report_payload(
         "self_selects": self_selects,
         "not_called_claims": not_called_claims,
         "blocked_actions": blocked_actions,
+        "blocked_not_sent": blocked_not_sent,
         "unresolved_count": unresolved_count,
         "unresolved_actions": unresolved_actions,
         "missing_required_tools": missing_tools,
@@ -281,6 +303,12 @@ def build_backend_execution_report(
                 str(item.get("tool_name") or "") for item in blocked_write_drafts
             )
         )
+
+    for draft in blocked_write_drafts:
+        item = draft.get("planned_action") if isinstance(draft, dict) else None
+        if isinstance(item, dict):
+            target = item.get("query") or item.get("order_id") or item.get("symbol") or item.get("stock_code")
+            lines.append(f"- BLOCKED_NOT_SENT：{item.get('action')} {target}；写请求次数 0，不存在待回读或自动补发。")
 
     unresolved = int((execution_summary or {}).get("unresolved_count") or 0)
     if unresolved > 0:

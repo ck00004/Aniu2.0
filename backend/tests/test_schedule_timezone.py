@@ -546,6 +546,7 @@ def test_process_due_schedule_runs_due_retry_when_window_arrives(monkeypatch, tm
             enabled=True,
             retry_count=1,
             retry_after_at=datetime(2026, 4, 13, 7, 20, tzinfo=timezone.utc),
+            retry_deadline_at=datetime(2026, 4, 13, 7, 45, tzinfo=timezone.utc),
             next_run_at=datetime(2026, 4, 14, 7, 30, tzinfo=timezone.utc),
         )
         normal_schedule = StrategySchedule(

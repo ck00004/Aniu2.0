@@ -180,14 +180,15 @@ def prefetch_news_source_context(
         current_time=current_time,
         emit=emit,
     )
+    carry_length = 0
     if feed:
         complete = not meta.get("has_more")
         if analysis_text or not items:
             if feed.previous:
                 if analysis_text:
-                    analysis_text = (
-                        feed.previous[-3500:] + "\n[本轮新增]\n" + analysis_text
-                    )
+                    carry = feed.previous[-3500:]
+                    carry_length = len(carry)
+                    analysis_text = carry + "\n[本轮新增]\n" + analysis_text
                 else:
                     analysis_text = feed.previous
                     analysis_meta.update(
@@ -198,7 +199,16 @@ def prefetch_news_source_context(
             meta["incomplete"] = True
             if analysis_text:
                 analysis_text = "[分页不完整，待核验]\n" + analysis_text
+    # Keep invalidation visible in every subsequent snapshot, not just the
+    # revision run. Old historical model conclusions are not active evidence.
+    invalidated = meta.get("invalidated_ids") or []
+    invalidation_notice = ""
+    if invalidated:
+        invalidation_notice = ("[" + source_label + " 旧版本证据已失效："
+            + "、".join(f"E{event_id}" for event_id in invalidated)
+            + f"；共 {meta.get('invalidated_total', len(invalidated))} 条。旧结论需根据当前有效版本重新核验。]\n")
     combined_meta = dict(meta)
+    combined_meta["carry_length"] = carry_length if not meta.get("incomplete") else 0
     combined_meta["source_key"] = source_key
     combined_meta["source_label"] = source_label
     combined_meta["analysis_text"] = analysis_text
@@ -211,7 +221,7 @@ def prefetch_news_source_context(
             combined_meta["analysis_meta"]["status"] = "ok"
         combined_meta["analysis_meta"]["fallback_used"] = False
         context_text = build_analysis_context_text(
-            analysis_text=analysis_text,
+            analysis_text=invalidation_notice + analysis_text,
             item_count=meta.get("item_count", len(items)),
             target_day=target_day,
             current_time=current_time,
@@ -238,6 +248,8 @@ def prefetch_news_source_context(
         )
     if feed and feed.previous and raw_context:
         raw_context = "[已有诊断]\n" + feed.previous[-3000:] + "\n" + raw_context
+    if raw_context and invalidation_notice:
+        raw_context = invalidation_notice + raw_context
     return raw_context, combined_meta
 
 

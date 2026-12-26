@@ -18,7 +18,7 @@ const phases: Record<string, string> = {
   checking: '识别数据库版本', backup: '创建一致性备份', backup_check: '检查备份完整性',
   inventory: '记录迁移前的数据', schema: '创建缺少的表', repair: '补齐字段与索引',
   backfill: '分批回填历史任务', validate: '核对数据与外键', commit: '提交迁移',
-  research: '升级研究数据表', restore: '恢复任务与交易意图', ready: '已就绪'
+  research: '升级研究数据表', schedule_deadline: '升级任务截止时间与记忆分级', restore: '恢复任务与交易意图', ready: '已就绪'
 }
 const failures: Record<string, string> = {
   space: '可用磁盘空间不足。请为数据库备份及事务日志预留空间。',

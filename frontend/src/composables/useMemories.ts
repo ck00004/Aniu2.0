@@ -11,6 +11,8 @@ export type MemoryTab = 'dreams' | 'items' | 'activities'
 export interface MemoryDraft {
   content: string
   reason: string
+  trust_level: 'L2' | 'L3' | 'L4'
+  review_evidence: string
 }
 
 export function useMemories() {
@@ -28,7 +30,7 @@ export function useMemories() {
 
   // 编辑/新建
   const editingMemory = ref<MemoryItem | null>(null)
-  const draft = ref<MemoryDraft>({ content: '', reason: '' })
+  const draft = ref<MemoryDraft>({ content: '', reason: '', trust_level: 'L3', review_evidence: '' })
   const editorOpen = ref(false)
   const saving = ref(false)
   const versionConflict = ref(false)
@@ -120,7 +122,7 @@ export function useMemories() {
   function openCreateEditor(): void {
     resetMessages()
     editingMemory.value = null
-    draft.value = { content: '', reason: '' }
+    draft.value = { content: '', reason: '', trust_level: 'L3', review_evidence: '' }
     editorOpen.value = true
   }
 
@@ -130,6 +132,8 @@ export function useMemories() {
     draft.value = {
       content: memory.content,
       reason: memory.reason ?? '',
+      trust_level: memory.trust_level ?? 'L3',
+      review_evidence: memory.review_evidence ?? '',
     }
     editorOpen.value = true
   }
@@ -137,7 +141,7 @@ export function useMemories() {
   function closeEditor(): void {
     editorOpen.value = false
     editingMemory.value = null
-    draft.value = { content: '', reason: '' }
+    draft.value = { content: '', reason: '', trust_level: 'L3', review_evidence: '' }
     versionConflict.value = false
   }
 
@@ -147,17 +151,31 @@ export function useMemories() {
       errorMessage.value = '记忆内容不能为空。'
       return false
     }
+    const prior = editingMemory.value
+    let level = draft.value.trust_level ?? 'L3'
+    let evidence = draft.value.review_evidence?.trim() || null
+    if (prior && (content !== prior.content || draft.value.reason.trim() !== (prior.reason ?? '')) &&
+        level === (prior.trust_level ?? 'L3') && evidence === (prior.review_evidence ?? null)) {
+      level = 'L3'
+      evidence = null
+    }
+    if (level !== 'L3' && !evidence) {
+      errorMessage.value = 'L2/L4 必须填写独立复核依据或反例。'
+      return false
+    }
     saving.value = true
     resetMessages()
     try {
       if (editingMemory.value === null) {
-        await api.createMemory(content, draft.value.reason.trim() || null)
+        await api.createMemory(content, draft.value.reason.trim() || null, level, evidence)
         noticeMessage.value = '记忆已创建。'
       } else {
         await api.updateMemory(editingMemory.value.id, {
           content,
           reason: draft.value.reason.trim() || null,
           expected_version: editingMemory.value.version,
+          trust_level: level,
+          review_evidence: evidence,
         })
         noticeMessage.value = '记忆已更新。'
       }

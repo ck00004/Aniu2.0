@@ -375,7 +375,8 @@ def create_memory(
 ) -> MemoryItemRead:
     try:
         item = memory_service.create_memory(
-            db, content=payload.content, reason=payload.reason
+            db, content=payload.content, reason=payload.reason,
+            trust_level=payload.trust_level, review_evidence=payload.review_evidence,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -396,6 +397,8 @@ def update_memory(
             content=payload.content,
             reason=payload.reason,
             expected_version=payload.expected_version,
+            trust_level=payload.trust_level,
+            review_evidence=payload.review_evidence,
         )
     except MemoryVersionConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

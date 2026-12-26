@@ -159,7 +159,7 @@ test('saveDraft 新建记忆后刷新列表', async () => {
   try {
     const manager = useMemories()
     manager.openCreateEditor()
-    manager.draft.value = { content: '高开低走不追高', reason: '教训' }
+    manager.draft.value = { content: '高开低走不追高', reason: '教训', trust_level: 'L3', review_evidence: '' }
 
     const saved = await manager.saveDraft()
     assert.equal(saved, true)
@@ -176,7 +176,7 @@ test('saveDraft 空内容被拒绝且不发起请求', async () => {
   try {
     const manager = useMemories()
     manager.openCreateEditor()
-    manager.draft.value = { content: '   ', reason: '' }
+    manager.draft.value = { content: '   ', reason: '', trust_level: 'L3', review_evidence: '' }
 
     const saved = await manager.saveDraft()
     assert.equal(saved, false)
@@ -194,7 +194,7 @@ test('saveDraft 编辑携带乐观锁版本号', async () => {
     await manager.loadMemories()
     const memory = manager.memories.value[0]!
     manager.openEditEditor(memory)
-    manager.draft.value = { content: '更新后的内容', reason: '' }
+    manager.draft.value = { content: '更新后的内容', reason: '', trust_level: 'L3', review_evidence: '' }
 
     const saved = await manager.saveDraft()
     assert.equal(saved, true)
@@ -203,6 +203,8 @@ test('saveDraft 编辑携带乐观锁版本号', async () => {
       content: '更新后的内容',
       reason: null,
       expected_version: memory.version,
+      trust_level: 'L3',
+      review_evidence: null,
     })
   } finally {
     mocks.restore()
@@ -219,7 +221,7 @@ test('saveDraft 版本冲突被识别并提示', async () => {
     const manager = useMemories()
     await manager.loadMemories()
     manager.openEditEditor(manager.memories.value[0]!)
-    manager.draft.value = { content: '新内容', reason: '' }
+    manager.draft.value = { content: '新内容', reason: '', trust_level: 'L3', review_evidence: '' }
 
     const saved = await manager.saveDraft()
     assert.equal(saved, false)

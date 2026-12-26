@@ -86,8 +86,10 @@
               <div class="memories-item-main">
                 <p class="memories-item-content">{{ memory.content }}</p>
                 <p v-if="memory.reason" class="memories-item-reason">{{ memory.reason }}</p>
+                <p v-if="memory.review_evidence" class="memories-item-reason">复核依据：{{ memory.review_evidence }}</p>
                 <div class="memories-item-meta">
                   <span class="status-chip tone-soft">v{{ memory.version }}</span>
+                  <span class="status-chip tone-soft">{{ memory.trust_level ?? 'L3' }} {{ memory.trust_level === 'L2' ? '人工复核' : memory.trust_level === 'L4' ? '失效' : '未验证' }}</span>
                   <span class="memories-item-time">更新于 {{ formatMemoryTime(memory.updated_at) }}</span>
                 </div>
               </div>
@@ -274,6 +276,19 @@
           ></textarea>
         </label>
 
+        <label class="memories-field">
+          <span class="meta-label">记忆等级（不可覆盖系统风控或用户策略）</span>
+          <select v-model="draft.trust_level" class="memories-textarea">
+            <option value="L3">L3 未验证观察，仅供研究</option>
+            <option value="L2">L2 人工复核经验，仅供辅助</option>
+            <option value="L4">L4 已失效，不参与检索</option>
+          </select>
+          <small>修改已复核内容后，若未更新复核依据，将重新标记为 L3。</small>
+        </label>
+        <label v-if="draft.trust_level !== 'L3'" class="memories-field">
+          <span class="meta-label">独立证据 / 失效反例（必填）</span>
+          <textarea v-model="draft.review_evidence" class="memories-textarea" rows="2" maxlength="1000" />
+        </label>
         <div class="memories-editor-actions">
           <button class="button ghost" type="button" @click="closeEditor">取消</button>
           <button

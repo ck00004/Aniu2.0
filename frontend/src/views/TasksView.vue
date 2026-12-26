@@ -383,10 +383,10 @@
                   class="execution-report-row"
                 >
                   <span class="execution-report-main">
-                    {{ item.toolName }}（{{ item.actionType }}）
+                    {{ item.toolName }}（{{ item.actionType }}） {{ item.target || '' }}
                     <small v-if="item.reason" class="execution-report-reason">{{ item.reason }}</small>
                   </span>
-                  <span class="execution-report-status tone-error">已拦截</span>
+                  <span class="execution-report-status tone-error">{{ item.writeAttempts === 0 ? '已拦截 · 未发送（0次）' : '已拦截' }}</span>
                 </div>
               </div>
             </div>

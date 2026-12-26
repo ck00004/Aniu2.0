@@ -104,7 +104,8 @@ def test_budget_limits_are_per_task():
         a.tool("mx_query_market", {"q": "foo"})
     b = Budget(Options(tokens=2048))
     send = Mock(return_value={"usage": {"total_tokens": 2049}})
-    b.transport(send, payload={"messages": []}, timeout_seconds=60)
+    with pytest.raises(BudgetExceeded):
+        b.transport(send, payload={"messages": []}, timeout_seconds=60)
     with pytest.raises(BudgetExceeded):
         b.check()
     assert b.report()["tokens"] == 2049

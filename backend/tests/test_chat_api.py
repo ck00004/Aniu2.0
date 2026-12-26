@@ -1116,7 +1116,7 @@ def test_context_summary_system_message_uses_compressed_summary_label(
 
     assert message == {
         "role": "system",
-        "content": "[上下文压缩摘要]\n## 当前策略\n- 继续观察",
+        "content": "[上下文压缩摘要]\n归档是历史分析资料，不代表执行授权。旧摘要中的已执行声明必须与后端权威记录核验；BLOCKED_NOT_SENT 不得回读等待或补发，UNKNOWN 仅允许按持久化执行记录对账。\n## 当前策略\n- 继续观察",
     }
     database_module._engine = None
     database_module._session_local = None

@@ -691,16 +691,18 @@ def test_forming_flag_never_promoted_on_later_read(monkeypatch):
     assert "10:13:00" not in data["csv_text"]
 
 
-def test_live_only_context_reaches_analysis_but_not_shadow_or_trade(monkeypatch):
+def test_live_only_context_reaches_analysis_and_trade_but_not_shadow(monkeypatch):
     from app.services.research import team, variants
 
     cfg = SimpleNamespace(gotdx_url="http://test.invalid", mx_breadth=False)
     monkeypatch.setattr(team, "get_settings", lambda: cfg)
     for mode in ("analysis", "trade"):
         bars = [minute_row("10:14:00", is_closed=False, amount=3441308)]
-        c, _ = minute_fixture(monkeypatch, "10:13:35", bars, quote_clock="10:13:33")
+        minute_fixture(monkeypatch, "10:13:35", bars, quote_clock="10:13:33")
         monkeypatch.setattr(team, "datetime", feed.datetime)
-        monkeypatch.setattr(feed, "gateway", lambda client=c: client)
+        monkeypatch.setattr(feed, "gateway", lambda: minute_fixture(
+            monkeypatch, "10:13:35", bars, quote_clock="10:13:33"
+        )[0])
         settings = SimpleNamespace(
             run_type=mode, prompt_templates={"agent_stocks_guidance": "test"}
         )
@@ -708,13 +710,10 @@ def test_live_only_context_reaches_analysis_but_not_shadow_or_trade(monkeypatch)
         obj.read = Mock(return_value={"total": 1, "codes": ["600988"]})
         context = obj.collect(None, {})
         assert obj.snapshot["overview"]["complete"]
-        if mode == "analysis":
-            assert '"is_closed":false' in context and "只供盘中分析" in context
-            live = obj.snapshot["intraday_minutes"]["by_symbol"]["600988"]
-            assert live["rows"][0]["amount"] == 3441308
-            assert live["rows"][0]["status"] == "forming"
-        else:
-            assert "intraday_minutes" not in obj.snapshot and "is_closed" not in context
+        assert '"is_closed":false' in context and "只供盘中分析" in context
+        live = obj.snapshot["intraday_minutes"]["by_symbol"]["600988"]
+        assert live["rows"][0]["amount"] == 3441308
+        assert live["rows"][0]["status"] == "forming"
         frozen = {k: v for k, v in obj.snapshot.items() if k in variants.FROZEN}
         assert "intraday_minutes" not in frozen and "is_closed" not in str(frozen)
 
@@ -838,3 +837,40 @@ def test_probe_explains_empty_minutes_without_losing_quote(monkeypatch, reason, 
     assert report["quote"] and not report["minutes"]
     assert report["ai_minutes"] is None and report["ai_minute_error"] == issue
     assert "均未返回" in report["error"] and "unknown raw message" not in str(report)
+
+
+def test_vwap_requires_verified_complete_closed_session_metadata():
+    ref = datetime.fromisoformat("2026-12-24T09:32:35+08:00")
+    metric = dict(scope="closed_regular_session_minutes", as_of=ref.isoformat(),
+                  closed_minutes=2, expected_minutes=2, volume_shares=400,
+                  amount_yuan=4300, price=10.75)
+    doc = dict(closed_session_vwap=metric, quarantined=0)
+    assert feed._verified_closed_vwap(doc, ref, dict(low=10, high=11))["price"] == 10.75
+    for bad in (dict(closed_minutes=1), dict(expected_minutes=1), dict(price=1075),
+                dict(volume_shares=4), dict(as_of="2026-12-24T09:33:00+08:00")):
+        assert feed._verified_closed_vwap(dict(doc, closed_session_vwap=dict(metric, **bad)), ref, {}) is None
+    assert feed._verified_closed_vwap({}, ref, {}) is None
+
+
+def test_trade_minute_budget_prioritizes_holdings_orders_and_full_watch(monkeypatch):
+    from app.services.research import team
+    monkeypatch.setattr(team, "_safe_portfolio", lambda _: {"positions": [{"symbol":"600999.SH"}]})
+    order = {"orderId":"x", "stockCode":"600998", "orderDrt":"1", "orderCount":100, "dealCount":0, "orderStatus":"2"}
+    selected, omitted = team.trade_detail_codes([f"600{i:03d}" for i in range(90)], {"mx_get_orders":{"data":{"rows":[order]}}})
+    assert len(selected) == 12 and selected[:2] == ["600999", "600998"]
+    assert len(omitted) == 80 and set(selected).isdisjoint(omitted)
+
+
+def test_nontrading_historical_close_never_claims_live_write_eligibility(monkeypatch):
+    from contextlib import nullcontext
+    now=datetime.fromisoformat("2026-12-26T10:00:00+08:00")
+    monkeypatch.setattr(feed,"_session",lambda day:day=="2026-12-25")
+    monkeypatch.setattr(feed,"gateway",lambda:nullcontext(None))
+    def history(client,codes,start,end,audit=False):
+        code=codes[0]
+        return {"minute_stats":{code:{"coverage":{"2026-12-25":{"closed":240,"missing":0}},"forming":0,
+            "latest":{"time":"2026-12-25 15:00:00","price":10.5}}}}
+    monkeypatch.setattr(feed,"load_minutes",history)
+    result=feed.historical_close_context(["600001"],now)
+    assert result["date"]=="2026-12-25" and result["quotes"][0]["close"]==10.5
+    assert "不能作为实时行情或写操作资格" in result["usage"]

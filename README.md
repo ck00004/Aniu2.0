@@ -1,7 +1,7 @@
 <div align="center">
   <img src="./frontend/public/mark.svg" alt="Aniu" width="72" />
 
-# Aniu 2.1.0
+# Aniu 2.1.1
 
 **A 股研究、模拟交易与复盘工作台**
 
@@ -10,11 +10,11 @@
 
 Aniu 将金十和财联社的资讯、妙想模拟组合、策略研究和委托核对集中在一个桌面页面。打开一轮任务，可以查到模型使用的证据、计划修改记录、反方意见和执行器收到的结果。
 
-主分支当前版本为 2.1.0。新增情绪周期、持仓建仓依据、事件核验、收益归因、多模型对照和跨轮组合回测。参见[使用示例与数据口径](docs/ANIU_21.md)和[P0 至 P3 功能清单与验收进度](docs/PROGRESS.md)。
+主分支当前版本为 2.1.1。2.1.0 新增情绪周期、持仓建仓依据、事件核验、收益归因、多模型对照和跨轮组合回测。参见[使用示例与数据口径](docs/ANIU_21.md)和[P0 至 P3 功能清单与验收进度](docs/PROGRESS.md)。
 
 **验收范围**　妙想已做只读核验。买卖与撤单仅做本地模拟，gotdx 的真实竞价和分钟线仍需在部署网络验证。多 Agent 协作与自动影子研究默认关闭。
 
-**已有用户请先阅读[从旧版升级](#从旧版升级)。** 2.1.0 会在首次连接旧 SQLite 数据库时创建一致性备份。迁移和运行状态恢复完成前，定时调度及业务接口保持关闭。已启用的定时任务会在服务就绪后恢复。
+**已有用户请先阅读[从旧版升级](#从旧版升级)。** 2.1.1 会在首次连接旧 SQLite 数据库时创建一致性备份。迁移和运行状态恢复完成前，定时调度及业务接口保持关闭。已启用的定时任务会在服务就绪后恢复。
 
 ## 安装
 
@@ -174,16 +174,13 @@ screen -r aniu21
 
 不带参数时仅预检。预检会读取本地配置、交易开关和已启用任务数，不验证私有提示词。启动会编译网关，按需执行 `npm ci` 并重新构建前端，检查服务健康和匿名访问限制。网关健康检查不验证上游行情。若启动中途失败，先用 `--status` 和 `screen -ls` 检查，已启动的窗口可能仍在运行。等待任务结束后用 `./start-aniu-lan.sh --stop` 停止，或用 `./start-aniu-lan.sh --restart` 重启。
 
+### 2.1.1 稳定性与决策质量修复
+
+详见 [2.1.1 六阶段修复、升级与验收](docs/ANIU_211.md)。核心短线擒龙提示词与用户配置不改写；新增明确的未发送执行证据、有限盘中证据、完整 JSON 研究意见、上下文预算、独立资讯预处理和任务截止时间、记忆人工复核。启动仍可能恢复用户原已启用的任务，需要交互输入 `START` 明确确认。
+
 ### 回归测试
 
-从项目根目录执行。使用测试配置，后端禁止外部网络访问，数据库升级测试仅使用临时文件。
-
-```bash
-(cd backend && env -u OPENAI_API_KEY -u OPENAI_BASE_URL -u MX_APIKEY -u SQLITE_DB_PATH \
-  ANIU_GOTDX_URL= ANIU_MX_BREADTH=false MX_API_URL=https://test.invalid .venv/bin/python -m pytest -q --disable-socket --allow-unix-socket)
-(cd frontend && npm test && npm run build)
-(cd marketd && go test ./... && go vet ./...)
-```
+按 [2.1.1 离线回归命令](docs/ANIU_211.md#完整离线回归不使用生产数据库) 在干净源码目录运行，避免读取运行环境中的 `.env` 或生产数据库；后端禁止外部网络访问，数据库升级测试仅使用临时文件。
 
 重点测试位于 [数据库升级](backend/tests/test_database_upgrade.py)、[计划版本与推理参数](backend/tests/test_agent_revisions.py) 和 [研究协作与交易核对](backend/tests/test_research_desk.py)。离线回归不能代替实际服务联调。
 

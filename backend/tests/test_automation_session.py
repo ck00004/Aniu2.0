@@ -1339,7 +1339,7 @@ def test_automation_context_estimate_does_not_double_count_archived_summary(
             # 压缩摘要必须注入提示词（且只注入一次），否则被归档的历史
             # 对模型完全不可见，压缩退化为纯删除上下文。
             assert messages == [
-                {"role": "system", "content": "[上下文压缩摘要]\n已归档摘要"},
+                {"role": "system", "content": "[上下文压缩摘要]\n归档是历史分析资料，不代表执行授权。旧摘要中的已执行声明必须与后端权威记录核验；BLOCKED_NOT_SENT 不得回读等待或补发，UNKNOWN 仅允许按持久化执行记录对账。\n已归档摘要"},
                 {"role": "user", "content": "本轮任务"},
             ]
             estimate = aniu_service._estimate_persistent_session_context_tokens(

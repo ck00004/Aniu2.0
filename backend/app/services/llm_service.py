@@ -213,6 +213,9 @@ def accumulate_usage(responses: Any) -> dict[str, int] | None:
 def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
     if cancel_event is not None and cancel_event.is_set():
         raise LLMStreamCancelled("客户端连接已断开。")
+    budget = scope.get()
+    if budget is not None:
+        budget.check()
 
 
 def _format_error_message(prefix: str, detail: str) -> str:
@@ -1410,8 +1413,9 @@ class LLMService:
             retry_delay = _LLM_UPSTREAM_RETRY_DELAY_SECONDS
             if last_error.retry_after is not None:
                 retry_delay = min(float(last_error.retry_after), 30.0)
+            budget = scope.get()
             _sleep_before_retry(
-                retry_delay,
+                min(retry_delay, budget.remaining()) if budget else retry_delay,
                 cancel_event=cancel_event,
             )
 

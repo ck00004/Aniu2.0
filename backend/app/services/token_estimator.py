@@ -48,6 +48,8 @@ def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
             continue
         combined_parts.append(_normalize_content_text(message.get("content")))
         combined_parts.append(_normalize_content_text(message.get("tool_calls")))
+        combined_parts.append(_normalize_content_text(message.get("reasoning_content")))
+        combined_parts.append(_normalize_content_text(message.get("tool_call_id")))
         combined_parts.append(str(message.get("role") or ""))
         structural_overhead += 16
 

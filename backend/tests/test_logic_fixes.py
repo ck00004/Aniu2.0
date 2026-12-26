@@ -917,6 +917,7 @@ def test_fail_stale_running_runs_advances_affected_schedule(
             StrategyRun(
                 status="running",
                 run_type="trade",
+                trigger_source="schedule",
                 schedule_id=schedule.id,
             )
         )

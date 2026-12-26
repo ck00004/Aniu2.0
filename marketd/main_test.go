@@ -211,3 +211,28 @@ func TestHeartbeatDistinguishesLocalAndUpstream(t *testing.T) {
 		t.Fatalf("status %d %s", w.Code, w.Body)
 	}
 }
+
+func TestClosedSessionVWAPRequiresAllDueClosedMinutes(t *testing.T) {
+	at := time.Date(2026, 12, 24, 9, 32, 35, 0, shanghai)
+	rows := []obj{
+		{"time": "2026-12-24 09:31:00", "volume": uint64(100), "amount": float64(1000), "is_closed": true},
+		{"time": "2026-12-24 09:32:00", "volume": uint64(300), "amount": float64(3300), "is_closed": true},
+		{"time": "2026-12-24 09:33:00", "volume": uint64(999), "amount": float64(99999), "is_closed": false},
+	}
+	metric := closedSessionVWAP(rows, at)
+	if metric == nil || metric["price"] != 10.75 || metric["closed_minutes"] != 2 {
+		t.Fatal(metric)
+	}
+	if closedSessionVWAP(rows[1:], at) != nil {
+		t.Fatal("missing minute accepted")
+	}
+	rows[0]["is_closed"] = false
+	if closedSessionVWAP(rows, at) != nil {
+		t.Fatal("forming bar accepted as closed")
+	}
+	rows[0]["is_closed"] = true
+	rows[0]["amount"] = float64(0)
+	if closedSessionVWAP(rows, at) != nil {
+		t.Fatal("invalid units accepted")
+	}
+}

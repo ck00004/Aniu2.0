@@ -150,6 +150,11 @@ with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as c:
 switch = ("开启" if trade[0] else "关闭") if trade else "未配置"
 print(f"数据库 {db}\n交易开关{switch}，已启用定时任务 {jobs} 条")
 PY
+if [[ "$mode" == --start || "$mode" == --restart ]]; then
+  [[ -t 0 ]] || die '启动或重启须在交互终端确认，可能恢复已有定时任务和交易'
+  read -r -p '确认已核对数据库、停止其他实例，并允许恢复已启用调度？输入 START 继续：' confirmation
+  [[ "$confirmation" == START ]] || die '未确认启动，未改变运行中的服务'
+fi
 if [[ "$mode" == --restart ]]; then stop_services; fi
 check_idle
 echo '启动后将恢复已有调度。请先停掉旧版后端及容器，HTTP 3003 仅限可信局域网。'

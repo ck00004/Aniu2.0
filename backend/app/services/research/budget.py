@@ -62,7 +62,10 @@ class Budget:
     def __init__(self, options: Options, cancel=None):
         self.options, self.cancel = options, cancel
         self.start = monotonic()
+        self.deadline = self.start + options.seconds
         self.snapshot_start = None
+        self.prompt_limit = None
+        self.snapshot_validator = None
         self.lock = Lock()
         self.cost = self.calls = self.reserved = 0
         self.repetitions = {}
@@ -78,12 +81,19 @@ class Budget:
             from app.services.llm_service import LLMStreamCancelled
 
             raise LLMStreamCancelled("运行已被用户中止。")
-        if monotonic() - self.start >= self.options.seconds:
+        if monotonic() >= min(self.deadline, self.start + self.options.seconds):
             self.stop = "超出任务时间预算"
         if self.cost > self.options.tokens:
             self.stop = "超出任务 Token 预算"
         if self.stop:
             raise BudgetExceeded(self.stop)
+
+    def limit_seconds(self, seconds):
+        self.deadline = min(self.deadline, self.start + max(0, seconds))
+
+    def remaining(self):
+        self.check()
+        return max(0.0, min(self.deadline, self.start + self.options.seconds) - monotonic())
 
     def before_execution(self):
         self.check()
@@ -92,6 +102,9 @@ class Budget:
             and monotonic() - self.snapshot_start >= self.options.max_age
         ):
             self.stop = "研究快照超过有效期，需重新核验"
+            raise BudgetExceeded(self.stop)
+        if self.snapshot_validator is not None and not self.snapshot_validator():
+            self.stop = "后台资讯版本已改变，写操作需重新研究"
             raise BudgetExceeded(self.stop)
 
     def tool(self, name, args):
@@ -140,6 +153,9 @@ class Budget:
             )
         with self.lock:
             self.check()
+            if role.get() == "strategy" and self.prompt_limit is not None and estimate > self.prompt_limit:
+                self.stop = "主模型单次请求超过目标上下文预算，未发送请求"
+                raise BudgetExceeded(self.stop)
             if self.cost + self.reserved + estimate > self.options.tokens:
                 self.stop = "剩余 Token 预算不足以发送下一次请求"
                 raise BudgetExceeded(self.stop)
@@ -150,7 +166,7 @@ class Budget:
         start = monotonic()
         kwargs["timeout_seconds"] = min(
             kwargs["timeout_seconds"],
-            max(1, int(self.options.seconds - (start - self.start))),
+            max(0.001, self.deadline - start),
         )
         response = None
         try:
@@ -192,6 +208,8 @@ class Budget:
                         tokens=0,
                         estimated=False,
                         failures=0,
+                        failed_tokens=0,
+                        max_input_estimate=0,
                         efforts=[],
                     ),
                 )
@@ -200,9 +218,13 @@ class Budget:
                 metric["tokens"] += value
                 metric["estimated"] |= used <= 0
                 metric["failures"] += int(response is None)
+                metric["failed_tokens"] += value if response is None else 0
+                metric["max_input_estimate"] = max(metric["max_input_estimate"], estimate)
                 effort = body.get("reasoning_effort") or "default"
                 if effort not in metric["efforts"]:
                     metric["efforts"].append(effort)
+            if response is not None:
+                self.check()
 
     def report(self):
         with self.lock:

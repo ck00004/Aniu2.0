@@ -129,6 +129,7 @@ class StrategySchedule(Base):
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     retry_after_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    retry_deadline_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
@@ -408,6 +409,8 @@ class MemoryItem(Base):
     content: Mapped[str] = mapped_column(Text)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     version: Mapped[int] = mapped_column(Integer, default=1)
+    trust_level: Mapped[str] = mapped_column(String(2), default="L3")
+    review_evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now()
     )
@@ -566,6 +569,18 @@ class NewsCheckpoint(Base):
     last_sweep: Mapped[int] = mapped_column(Integer)
     summary: Mapped[str] = mapped_column(Text)
     profile: Mapped[str] = mapped_column(String(64))
+
+
+class NewsPreparationRecord(Base):
+    """One background batch's actual/estimated cost, independent of decision runs."""
+    __tablename__ = "news_preparation_records"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    slot: Mapped[str] = mapped_column(String(80))
+    status: Mapped[str] = mapped_column(String(16))
+    usage: Mapped[dict[str, Any]] = mapped_column(JSON)
+    source_status: Mapped[dict[str, Any]] = mapped_column(JSON)
 
 
 class NewsEvent(Base):

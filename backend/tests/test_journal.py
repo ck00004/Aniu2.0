@@ -124,7 +124,7 @@ def test_attribution_uses_execution_and_real_prices_only(api):
     assert api.get(base + "/attribution?fee=-1").status_code == 422
 
 
-def test_memory_downweights_stale():
+def test_memory_excludes_explicitly_invalidated_from_ranked_research():
     now = datetime.now(timezone.utc)
     result = journal.rank_memory(
         [
@@ -134,4 +134,4 @@ def test_memory_downweights_stale():
         ["600001"],
         now,
     )
-    assert result[0]["kind"] == "错误" and result[-1]["id"] == 0
+    assert result[0]["kind"] == "错误" and all(item["id"] != 0 for item in result)

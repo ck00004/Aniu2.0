@@ -362,6 +362,52 @@ def watch_report(watch, now, minutes=False):
         )
 
 
+def detail_report(codes, now):
+    """Separate bounded read; a detail failure never invalidates the quote census."""
+    if codes:
+        try:
+            with gateway() as client:
+                report = overview(client, codes, now, minutes=True)
+            if "intraday_minutes" in report:
+                return report["intraday_minutes"]
+        except FeedError:
+            pass
+    return dict(usage=MINUTE_USAGE, unit="shares", by_symbol={}, errors={}, missing=list(codes))
+
+
+def historical_close_context(codes, now, limit=8):
+    """Read only known prior trading-day closed bars; not a live quote or write gate."""
+    day = next((now.date()-timedelta(days=i) for i in range(1,8)
+                if _session((now.date()-timedelta(days=i)).isoformat())), None)
+    if day is None:
+        return dict(usage="无可核实的上一交易日", date=None, quotes=[], missing=list(codes[:limit]))
+    selected = list(codes[:limit]); found=[]; missing=[]
+    started=monotonic()
+    from .budget import scope
+    try:
+        with gateway() as client:
+            for code in selected:
+                budget=scope.get()
+                if budget:
+                    budget.check()
+                if monotonic()-started>40:
+                    missing.extend([c for c in selected if c not in {q["symbol"] for q in found} and c not in missing]); break
+                try:
+                    r=load_minutes(client,[code],day,day,audit=True)
+                    stats=r["minute_stats"][code]
+                    cov=stats["coverage"].get(day.isoformat(),{})
+                    latest=stats["latest"]
+                    if cov.get("closed")!=240 or cov.get("missing")!=0 or stats.get("forming") or latest.get("time")!=f"{day.isoformat()} 15:00:00":
+                        missing.append(code); continue
+                    found.append(dict(symbol=code, close=latest["price"], time=latest["time"], closed_minutes=240))
+                except FeedError:
+                    missing.append(code)
+    except FeedError:
+        missing=selected
+    return dict(usage="仅上一交易日历史研究，日期与收盘覆盖明确，不能作为实时行情或写操作资格",date=day.isoformat(),
+                quotes=found,missing=missing,not_requested=list(codes[limit:]))
+
+
 def summary(r):
     message = f"gotdx 自选行情覆盖 {len(r['quotes'])}/{r.get('total') if r.get('total') is not None else '未知'}"
     if r["missing"]:
@@ -475,6 +521,34 @@ def _minute_path(doc):
     return path if path in MINUTE_PATHS else "unknown"
 
 
+def _verified_closed_vwap(doc, ref, quote):
+    """Gateway computes from its full validated bar set before wire truncation."""
+    metric = doc.get("closed_session_vwap")
+    if not isinstance(metric, dict) or metric.get("scope") != "closed_regular_session_minutes":
+        return None
+    try:
+        stamp = datetime.fromisoformat(metric["as_of"])
+        expected = sum(label <= ref.strftime("%H:%M") for label in MINUTE_ENDS)
+        volume, amount, price = metric["volume_shares"], metric["amount_yuan"], metric["price"]
+        if (stamp.tzinfo is None or stamp != ref or doc.get("quarantined", 0) != 0
+                or expected == 0 or type(metric["closed_minutes"]) is not int
+                or type(metric["expected_minutes"]) is not int
+                or metric["closed_minutes"] != expected or metric["expected_minutes"] != expected
+                or type(volume) is not int or not 0 < volume <= expected * 10**12
+                or type(amount) not in (float, int) or not isfinite(amount) or amount <= 0
+                or not _valid_price(price) or abs(price - amount / volume) > max(1e-8, price * 1e-8)):
+            return None
+        if _valid_price(quote.get("low")) and price < quote["low"] * 0.97:
+            return None
+        if _valid_price(quote.get("high")) and price > quote["high"] * 1.03:
+            return None
+        return dict(scope=metric["scope"], as_of=ref.isoformat(), closed_minutes=expected,
+                    expected_minutes=expected, volume_shares=volume, amount_yuan=amount,
+                    price=price, usage="仅完整已收盘常规分钟的量额加权均价；排除未收盘及不明确的竞价边界，不冒充交易所累计均价。")
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return None
+
+
 def _live_sample(quote, received):
     """Return only fresh observations, with explicit closure flags, for AI."""
     if not _intraday(received):
@@ -497,13 +571,19 @@ def _live_sample(quote, received):
         ]
         if not fresh:
             return None
-        return {
+        result = {
             "as_of": ref.isoformat(),
             "clock_source": source,
             "minute_path": _minute_path(quote["minutes"]),
             "rows": fresh,
             "quarantined": excluded,
         }
+        vwap = _verified_closed_vwap(quote["minutes"], ref, quote) if not excluded else None
+        if vwap:
+            result["closed_session_vwap"] = vwap
+        else:
+            result["vwap_status"] = "unavailable_or_incomplete"
+        return result
     except (ValueError, TypeError, KeyError, OverflowError):
         return None
 

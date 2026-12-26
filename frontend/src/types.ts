@@ -412,6 +412,8 @@ export interface MemoryItem {
   id: number
   content: string
   reason: string | null
+  trust_level?: 'L2' | 'L3' | 'L4'
+  review_evidence?: string | null
   version: number
   created_at: string
   updated_at: string

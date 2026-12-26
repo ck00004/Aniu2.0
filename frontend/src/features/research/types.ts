@@ -33,14 +33,16 @@ export interface Usage {
   tools: number
   stop?: string
   stages: Record<string, {
-    ms: number, tokens: number, requests: number, estimated: boolean, failures: number, efforts: string[]
+    ms: number, tokens: number, requests: number, estimated: boolean, failures: number, efforts: string[], failed_tokens?: number, max_input_estimate?: number
   }>
 }
 export interface Run {
   run_id: number, started_at: string, model: string, profile: string, status: string, run_type: string,
   tokens: number, outcome: string, assisted: number
 }
-export interface Desk { runs: Run[], options: Options, live: Usage[], before: number | null }
+export interface NewsPreparation { id:number, started_at:string, finished_at:string|null, status:string,
+  usage:Partial<Usage>, source_status:Record<string,string> }
+export interface Desk { runs: Run[], options: Options, live: Usage[], before: number | null, news_preparations?:NewsPreparation[] }
 export interface News {
   id: number, kind: string, time: string, title: string, source: string, version: number, important: boolean
 }
@@ -73,6 +75,9 @@ export interface RecordDetail {
   dossiers?: {id:string,action:string,symbol:string,quantity:number,reason:string,evidence_ids:string[],review_refs:string[],status:string}[]
   tracking?: Record<string,{origin?:{plan:string,run:number,time:string,price:number,remaining:number,reason:string,evidence:string[]}[], held_days?:number,since:string,days:number,initial?:Idea,latest?:Idea,peak:number|null,trough:number|null,next_check:string,timeline:{run:number,time:string,stance:string,ratio:number|null,volume:number}[]}>
   run_id: number, options: Options, model: string, profile: string, answer?: string, plan_id?: string,
+  market_data_state?:{acquisition:string,coverage_complete:boolean,fresh:boolean,historical_research_allowed:boolean,write_eligible_market:boolean}
+  news_preparation?:{preparation_id?:number|null,background_snapshot_state:string,background_age_seconds?:number|null,write_eligible?:boolean}
+  research_degraded?:string[]
   usage: Usage, blocked?: string, plans?: Plan[], revisions?: { revision: number, stage: string, status: string, actions: Plan[] }[],
   execution?: { overall_status: string, trades?: unknown[], cancels?: unknown[], self_selects?: unknown[], missing_required_tools: string[], blocked_actions: {reason:string}[] },
   notes: Record<string, Opinion>, review?: Opinion & { verdict: string },

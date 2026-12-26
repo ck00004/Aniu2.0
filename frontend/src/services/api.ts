@@ -372,13 +372,13 @@ export const api = {
       `${API_PREFIX}/memories?${params.toString()}`,
     )
   },
-  createMemory(content: string, reason: string | null) {
+  createMemory(content: string, reason: string | null, trust_level: 'L2' | 'L3' | 'L4' = 'L3', review_evidence: string | null = null) {
     return request<MemoryItem>(`${API_PREFIX}/memories`, {
       method: 'POST',
-      body: JSON.stringify({ content, reason }),
+      body: JSON.stringify({ content, reason, trust_level, review_evidence }),
     })
   },
-  updateMemory(memoryId: number, payload: { content?: string, reason?: string | null, expected_version: number }) {
+  updateMemory(memoryId: number, payload: { content?: string, reason?: string | null, expected_version: number, trust_level?: 'L2' | 'L3' | 'L4', review_evidence?: string | null }) {
     return request<MemoryItem>(`${API_PREFIX}/memories/${memoryId}`, {
       method: 'PUT',
       body: JSON.stringify(payload),

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 import queue
 import re
@@ -54,7 +55,7 @@ from app.services.execution_runner_service import execution_runner_service
 from app.services.llm_service import LLMStreamCancelled, llm_service
 from app.services.mx_service import MXClient
 from app.services.mx_skill_service import mx_skill_service
-from app.services.research.budget import scope, track
+from app.services.research.budget import BudgetExceeded, scope, track
 from app.services.research.team import Team, options_for
 from app.services.run_abort_service import run_abort_registry
 from app.services.run_payload_service import (
@@ -401,6 +402,7 @@ class AniuService:
             schedule.last_run_at = _assume_utc(schedule.last_run_at)
             schedule.next_run_at = _assume_utc(schedule.next_run_at)
             schedule.retry_after_at = _assume_utc(schedule.retry_after_at)
+            schedule.retry_deadline_at = _assume_utc(schedule.retry_deadline_at)
             schedule.created_at = _assume_utc(schedule.created_at)
             schedule.updated_at = _assume_utc(schedule.updated_at)
         return schedules
@@ -517,7 +519,7 @@ class AniuService:
             run.error_message = "运行中断：服务重启，任务未完成。"
             run.finished_at = now_utc()
             db.add(run)
-            if run.schedule_id:
+            if run.schedule_id and run.trigger_source == "schedule":
                 affected_schedule_ids.add(int(run.schedule_id))
         for schedule_id in affected_schedule_ids:
             schedule = db.get(StrategySchedule, schedule_id)
@@ -541,6 +543,7 @@ class AniuService:
                 )
             schedule.retry_count = 0
             schedule.retry_after_at = None
+            schedule.retry_deadline_at = None
             db.add(schedule)
         if stale_runs:
             db.commit()
@@ -1450,6 +1453,17 @@ class AniuService:
                 settings=settings,
                 manual_run_type=manual_run_type,
             )
+            slot_deadline = None
+            if schedule is not None and trigger_source == "schedule":
+                now = now_utc()
+                retry_at = _assume_utc(schedule.retry_after_at)
+                if retry_at is not None and retry_at <= now:
+                    slot_deadline = _assume_utc(schedule.retry_deadline_at)
+                else:
+                    due = _assume_utc(schedule.next_run_at)
+                    if due is None or due > now:
+                        due = now
+                    slot_deadline = self._schedule_slot_deadline(db, schedule, due)
             current_market_day_type = (
                 TRADING_DAY_TYPE
                 if trading_calendar_service.is_trading_day(now_shanghai().date())
@@ -1495,6 +1509,7 @@ class AniuService:
                 "prompt_templates": getattr(settings, "prompt_templates", {}),
                 "schedule_id": schedule.id if schedule else None,
                 "schedule_name": schedule.name if schedule else None,
+                "slot_deadline": slot_deadline,
                 "system_prompt": settings.system_prompt,
                 "task_prompt": schedule.task_prompt if schedule else manual_task_prompt,
                 "timeout_seconds": int(
@@ -1652,12 +1667,25 @@ class AniuService:
 
             settings = SimpleNamespace(**settings_snapshot)
             team = Team(run_id, settings, _emit, cancel_event)
+            team.budget.limit_seconds(int(getattr(settings, "timeout_seconds", team.options.seconds)))
+            if settings_snapshot.get("slot_deadline") is not None:
+                team.budget.limit_seconds((settings_snapshot["slot_deadline"] - now_utc()).total_seconds())
+            team.budget.check()
             team.data["strategy"] = f"schedule-{schedule_id}" if schedule_id else "manual-" + str(getattr(settings,"run_type","analysis"))
             token = scope.set(team.budget)
             track(run_id, team.budget)
-            prefetched_context, prefetched_context_meta = (
-                self._prefetch_analysis_context(settings=settings, emit=_emit)
-            )
+            from app.services.research.news_preparation import news_preparation, configured
+            if news_preparation.active and configured(settings):
+                if trigger_source == "schedule":
+                    prefetched_context, prefetched_context_meta = news_preparation.consume(settings, team.options, now_shanghai())
+                else:
+                    prefetched_context, prefetched_context_meta = news_preparation.manual_or_cached(settings, team.options, now_shanghai(), _emit)
+            else:
+                prefetched_context, prefetched_context_meta = self._prefetch_analysis_context(settings=settings, emit=_emit)
+            if isinstance(prefetched_context_meta, dict) and "background_snapshot_state" in prefetched_context_meta:
+                team.data["news_preparation"] = {k:prefetched_context_meta.get(k) for k in
+                    ("preparation_id","background_snapshot_state","background_age_seconds","background_cutoff")}
+
             _check_aborted()
             primary_prefetched_context_meta = self._select_primary_prefetched_context_meta(
                 prefetched_context_meta
@@ -1681,6 +1709,9 @@ class AniuService:
                     )
             try:
                 research_context = team.collect(client, prefetched_context_meta or {})
+                refreshed = team.refresh_before_decision(client, prefetched_context_meta or {})
+                if refreshed is not None:
+                    research_context = refreshed
                 settings.research_memory = team.snapshot.get("memory", [])
                 if research_context:
                     prefetched_context = sources.merge_prefetched_contexts(prefetched_context, research_context)
@@ -1764,6 +1795,20 @@ class AniuService:
 
                 decision = revisions.current_revision(decision)
                 team.validate(decision)
+                preparation = team.data.get("news_preparation") or {}
+                if preparation:
+                    fresh = preparation.get("background_snapshot_state") == "ready"
+                    if fresh:
+                        age = (now_shanghai() - datetime.fromisoformat(preparation["background_cutoff"])).total_seconds()
+                        fresh = 0 <= age < team.options.max_age and news_preparation.still_current(prefetched_context_meta,settings)
+                        if fresh:
+                            # The evidence must still be valid when the runner is reached.
+                            team.budget.deadline = min(team.budget.deadline, time.monotonic() + team.options.max_age - age)
+                            team.budget.snapshot_validator = lambda: news_preparation.still_current(prefetched_context_meta,settings)
+                    preparation["write_eligible"] = bool(fresh)
+                    if not fresh and actions.extract_planned_actions(decision.get("tool_calls")):
+                        decision["review_block"] = "后台资讯快照未就绪、已修订或过期，写操作需新鲜证据与新决策"
+                        team.data["blocked"] = decision["review_block"]
                 if team.options.collaborate and team.data["plans"]:
                     team.save()
                     team.budget.check()
@@ -1961,12 +2006,13 @@ class AniuService:
                         )
                     )
 
-                if schedule_id:
+                if schedule_id and trigger_source == "schedule":
                     schedule = db.get(StrategySchedule, schedule_id)
                     if schedule is not None:
                         schedule.last_run_at = completed_at
                         schedule.retry_count = 0
                         schedule.retry_after_at = None
+                        schedule.retry_deadline_at = None
                         schedule.next_run_at = self._safe_compute_next_run_at(
                             schedule,
                             from_time=completed_at_shanghai,
@@ -1997,6 +2043,7 @@ class AniuService:
                                     getattr(settings, "run_type", "analysis") or "analysis"
                                 ),
                                 "executed_action_count": len(executed_actions),
+                                "execution_report": execution_report_payload,
                                 "replay_messages": llm_service.extract_turn_replay_messages(
                                     runtime_trace.get("messages") if isinstance(runtime_trace, dict) else None,
                                     initial_message_count=int(
@@ -2078,7 +2125,7 @@ class AniuService:
                     self._hydrate_run_summary_metrics(run)
                     run.finished_at = now_utc()
                     db.add(run)
-                    if schedule_id:
+                    if schedule_id and trigger_source == "schedule":
                         schedule = db.get(StrategySchedule, schedule_id)
                         if schedule is not None:
                             schedule.last_run_at = now_utc()
@@ -2086,6 +2133,9 @@ class AniuService:
                                 schedule,
                                 from_time=now_shanghai(),
                             )
+                            schedule.retry_count = 0
+                            schedule.retry_after_at = None
+                            schedule.retry_deadline_at = None
                             db.add(schedule)
             _emit("failed", message=abort_message)
             raise
@@ -2098,7 +2148,7 @@ class AniuService:
                 exc,
             )
             with session_scope() as db:
-                if schedule_id:
+                if schedule_id and trigger_source == "schedule":
                     schedule = db.get(StrategySchedule, schedule_id)
                     if schedule is not None:
                         schedule.last_run_at = now_utc()
@@ -2108,6 +2158,7 @@ class AniuService:
                         )
                         schedule.retry_count = max(int(schedule.retry_count or 0), 0)
                         schedule.retry_after_at = None
+                        schedule.retry_deadline_at = None
                         db.add(schedule)
             _emit(
                 "failed",
@@ -2187,7 +2238,7 @@ class AniuService:
                             run.response_message_id = response_message.id
                             session_context.response_message_id = response_message.id
                             db.add(run)
-                if schedule_id:
+                if schedule_id and trigger_source == "schedule":
                     schedule = db.get(StrategySchedule, schedule_id)
                     if schedule is not None:
                         schedule.last_run_at = now_utc()
@@ -2195,16 +2246,29 @@ class AniuService:
                             schedule,
                             from_time=now_shanghai(),
                         )
-                        if trigger_source == "schedule":
-                            retry_count = max(int(schedule.retry_count or 0), 0)
-                            if retry_count < SCHEDULE_MAX_RETRIES:
-                                schedule.retry_count = retry_count + 1
-                                schedule.retry_after_at = now_utc() + SCHEDULE_RETRY_DELAY
-                            else:
-                                schedule.retry_count = 0
-                                schedule.retry_after_at = None
+                        retry_count = max(int(schedule.retry_count or 0), 0)
+                        retry_at = now_utc() + SCHEDULE_RETRY_DELAY
+                        deadline = settings_snapshot.get("slot_deadline")
+                        # Once any action has left the planning state, do not
+                        # auto-repeat this task. Reconciliation is separate.
+                        external_attempt = db.scalar(select(StrategyRunAction.id).where(
+                            StrategyRunAction.run_id == run_id,
+                            StrategyRunAction.status != "planned",
+                        ).limit(1)) is not None
+                        external_attempt |= db.scalar(select(TradeIntent.id).where(TradeIntent.run_id == run_id).limit(1)) is not None
+                        from app.db.models import SelfSelectIntent
+                        external_attempt |= db.scalar(select(SelfSelectIntent.id).where(SelfSelectIntent.run_id == run_id).limit(1)) is not None
+                        external_attempt |= bool(getattr(locals().get("outcome"), "executed", []))
+                        external_attempt |= bool(getattr(run, "executed_actions", None))
+                        if (not external_attempt and deadline is not None and retry_at < deadline
+                                and retry_count < SCHEDULE_MAX_RETRIES):
+                            schedule.retry_count = retry_count + 1
+                            schedule.retry_after_at = retry_at
+                            schedule.retry_deadline_at = deadline
                         else:
-                            schedule.retry_count = max(int(schedule.retry_count or 0), 0)
+                            schedule.retry_count = 0
+                            schedule.retry_after_at = None
+                            schedule.retry_deadline_at = None
                         db.add(schedule)
             _emit("failed", message=str(exc))
             raise
@@ -2306,60 +2370,128 @@ class AniuService:
         ).start()
         return run_id
 
+    def reconcile_idle_intents(self) -> dict:
+        """Separate read-only reconciliation; do not compete with a due decision or manual run."""
+        if not self._run_lock.acquire(blocking=False):
+            return {}
+        client = None
+        try:
+            from app.db.models import SelfSelectIntent
+            from app.services.trade_intent_service import trade_intent_service
+            from app.services.self_select_intent_service import self_select_intent_service
+            from skills.mx_core.execution import mx_execution_service
+            with session_scope() as db:
+                schedules = list(db.scalars(select(StrategySchedule).where(StrategySchedule.enabled.is_(True))).all())
+                now = now_utc()
+                if not schedules or any(
+                    _assume_utc(s.next_run_at) is None or _assume_utc(s.next_run_at) <= now+timedelta(seconds=90)
+                    or (s.retry_after_at and _assume_utc(s.retry_after_at) <= now+timedelta(seconds=90))
+                    for s in schedules):
+                    return {}
+                trade_open = db.scalar(select(TradeIntent.id).where(TradeIntent.status.in_(
+                    ("submitted","submitted_untracked","partially_filled","unknown"))).limit(1)) is not None
+                watch_open = list(db.scalars(select(SelfSelectIntent.symbol).where(
+                    SelfSelectIntent.status.in_(("submitted","unknown"))).distinct()).all())
+                if not trade_open and not watch_open:
+                    return {}
+                saved = db.scalar(select(AppSettings).limit(1))
+                key = getattr(saved,"mx_api_key",None)
+                if not key:
+                    return {}
+            client = MXClient(api_key=key)
+            result = trade_intent_service.reconcile_all_open_intents(client) if trade_open else {}
+            if watch_open:
+                snapshot = mx_execution_service._read_self_select_state(client)
+                if snapshot is not None:
+                    for code in watch_open:
+                        ok, _ = self_select_intent_service.reconcile_open_intents(symbol=code,read_state=lambda:snapshot)
+                        result["self_select_confirmed"] = result.get("self_select_confirmed",0)+int(ok)
+            return result
+        finally:
+            if client is not None:
+                client.close()
+            self._run_lock.release()
+
+    def _schedule_slot_deadline(self, db, schedule, due):
+        deadline = due + timedelta(seconds=max(1, schedule.timeout_seconds or 1800))
+        # Never let an older slot overrun an already configured later slot.
+        for other in db.scalars(select(StrategySchedule)).all():
+            upcoming = _assume_utc(other.next_run_at)
+            if other.enabled and upcoming is not None and due < upcoming < deadline:
+                deadline = upcoming
+        return deadline
+
     def process_due_schedule(self) -> None:
-        due_schedule_id: int | None = None
+        due_schedule_id = None
         with session_scope() as db:
             schedules = self.list_schedules(db)
             now = now_shanghai()
-            earliest_due_at: datetime | None = None
+            current = now.astimezone(timezone.utc)
+            due = []
             for schedule in schedules:
                 if not schedule.enabled:
                     continue
-                schedule_market_day_type = self._resolve_schedule_market_day_type(schedule)
+                market_day = self._resolve_schedule_market_day_type(schedule)
+                if not self._market_day_matches(market_day_type=market_day, current_day=now.date()):
+                    schedule.next_run_at = self._safe_compute_next_run_at(schedule, from_time=now)
+                    schedule.retry_count = 0
+                    schedule.retry_after_at = schedule.retry_deadline_at = None
+                    db.add(schedule)
+                    continue
                 if schedule.next_run_at is None:
-                    schedule.next_run_at = self._compute_next_run_at(
-                        schedule.cron_expression,
-                        market_day_type=schedule_market_day_type,
-                    )
+                    schedule.next_run_at = self._safe_compute_next_run_at(schedule, from_time=now)
                     db.add(schedule)
                     continue
-                if not self._market_day_matches(
-                    market_day_type=schedule_market_day_type,
-                    current_day=now.date(),
-                ):
-                    schedule.next_run_at = self._compute_next_run_at(
-                        schedule.cron_expression,
-                        from_time=now,
-                        market_day_type=schedule_market_day_type,
-                    )
+                retry = _assume_utc(schedule.retry_after_at)
+                deadline = _assume_utc(schedule.retry_deadline_at)
+                regular = _assume_utc(schedule.next_run_at)
+                if retry is not None and (deadline is None or deadline <= current or (regular and regular <= current)):
+                    db.add(StrategyRun(trigger_source="schedule", run_type=schedule.run_type,
+                        market_day_type=schedule.market_day_type, schedule_id=schedule.id, schedule_name=schedule.name,
+                        status="failed", error_message="已跳过：重试有效期未知、已过期或被新时段覆盖",
+                        started_at=current, finished_at=current, total_tokens=0, input_tokens=0,
+                        output_tokens=0, api_call_count=0, executed_trade_count=0))
+                    schedule.retry_count = 0
+                    schedule.retry_after_at = schedule.retry_deadline_at = None
                     db.add(schedule)
+                    retry = None
+                if retry is not None and retry <= current:
+                    due.append((retry, deadline, schedule, True))
+                elif regular is not None and regular <= current:
+                    due.append((regular, self._schedule_slot_deadline(db, schedule, regular), schedule, False))
+            # Newest valid slot wins; older overdue work is explicitly skipped,
+            # and a retry never jumps ahead of a newer normal slot.
+            normal_times = [at for at, end, _, retry in due if not retry and current < end]
+            latest_normal = max(normal_times, default=None)
+            valid = [entry for entry in due if current < entry[1] and
+                     (latest_normal is None or not entry[3])]
+            chosen = max(valid, key=lambda entry: (entry[0], not entry[3], -entry[2].id), default=None)
+            for entry in sorted(due, key=lambda e: e[0]):
+                at, end, schedule, retry = entry
+                if entry is chosen:
+                    due_schedule_id = schedule.id
                     continue
-                retry_after_at = _assume_utc(schedule.retry_after_at)
-                if retry_after_at is not None:
-                    retry_due = retry_after_at.astimezone(SHANGHAI_TZ)
-                    if retry_due <= now:
-                        if earliest_due_at is None or retry_due < earliest_due_at:
-                            earliest_due_at = retry_due
-                            due_schedule_id = schedule.id
-                        continue
-                if (
-                    schedule.next_run_at is not None
-                    and schedule.next_run_at.astimezone(SHANGHAI_TZ) <= now
-                ):
-                    schedule_due = schedule.next_run_at.astimezone(SHANGHAI_TZ)
-                    if earliest_due_at is None or schedule_due < earliest_due_at:
-                        earliest_due_at = schedule_due
-                        due_schedule_id = schedule.id
-
+                if chosen is not None and not retry and not chosen[3] and at == chosen[0] and current < end:
+                    # Same timestamp is a valid peer, not older/out-of-order work.
+                    continue
+                # No write action occurred. Record a terminal skipped run, with
+                # explicit reason, so operators can distinguish it from a crash.
+                reason = "已跳过：定时任务超过有效期" if current >= end else "已跳过：已有更新的任务时段"
+                db.add(StrategyRun(trigger_source="schedule", run_type=schedule.run_type,
+                    market_day_type=schedule.market_day_type, schedule_id=schedule.id, schedule_name=schedule.name,
+                    status="failed", error_message=reason, started_at=current, finished_at=current,
+                    total_tokens=0, input_tokens=0, output_tokens=0, api_call_count=0, executed_trade_count=0))
+                if not retry:
+                    schedule.next_run_at = self._safe_compute_next_run_at(schedule, from_time=now)
+                schedule.retry_count = 0
+                schedule.retry_after_at = schedule.retry_deadline_at = None
+                db.add(schedule)
         if due_schedule_id is not None:
             try:
                 self.execute_run(trigger_source="schedule", schedule_id=due_schedule_id)
             except RuntimeError as exc:
                 if "已有运行中的任务" in str(exc):
-                    logger.info(
-                        "process_due_schedule skipped because another run is active: schedule_id=%s",
-                        due_schedule_id,
-                    )
+                    logger.info("process_due_schedule skipped because another run is active: schedule_id=%s", due_schedule_id)
                     return
                 raise
 
@@ -3830,28 +3962,17 @@ class AniuService:
                 ),
             )
             budget = scope.get()
-            history_messages = self._build_persistent_session_history_messages(
-                history_records, news_meter=budget.news if budget else None
+            memories = self._retrieve_persistent_session_memory_messages(
+                session=session, settings=settings,
+                run_type=str(getattr(settings, "run_type", "analysis") or "analysis"),
+                task_prompt=str(getattr(settings, "task_prompt", "") or ""),
             )
-            messages = self._build_persistent_session_prompt_messages(
-                session=session,
-                history_messages=history_messages,
-                memory_messages=self._retrieve_persistent_session_memory_messages(
-                    session=session,
-                    settings=settings,
-                    run_type=str(getattr(settings, "run_type", "analysis") or "analysis"),
-                    task_prompt=str(getattr(settings, "task_prompt", "") or ""),
-                ),
+            messages, context_tokens_estimate = self._fit_automation_prompt(
+                session=session, settings=settings, records=history_records, memories=memories,
+                news_meter=budget.news if budget else None,
             )
-            context_tokens_estimate = self._estimate_persistent_session_context_tokens(
-                session=session,
-                settings=settings,
-                messages=messages,
-            )
-            context_tokens_estimate = max(
-                context_tokens_estimate,
-                estimate_messages_tokens(history_messages),
-            )
+            if budget:
+                budget.prompt_limit = self._automation_prompt_limit(settings)
             with db.no_autoflush:
                 run = db.get(StrategyRun, run_id)
                 if run is not None:
@@ -4238,6 +4359,49 @@ class AniuService:
             limit=limit,
         )
 
+    def _recover_legacy_blocked_authority(self, db, records):
+        """Recover only positively identified unsent historical drafts from backend records.
+
+        Never turn a raw model replay or missing action row alone into execution proof.
+        Cache the reconstruction in message metadata so cold payload reads are one-off.
+        """
+        from app.db.models import SelfSelectIntent
+        for record in records:
+            meta = dict(record.meta_payload or {}) if isinstance(record.meta_payload, dict) else {}
+            if (record.role != "assistant" or record.source != "automation_run" or not record.run_id
+                    or meta.get("execution_report") or meta.get("legacy_authority_checked")
+                    or "系统执行结果（后端权威记录）" not in str(record.content or "")
+                    or not any(mark in str(record.content or "") for mark in ("计划已拦截，未发送写请求", "BLOCKED_MISSING_DATA"))):
+                continue
+            run_id = record.run_id
+            report = None
+            try:
+                row = db.execute(select(StrategyRun.decision_payload, StrategyRun.executed_actions).where(StrategyRun.id == run_id)).first()
+                if row is not None and not row.executed_actions:
+                    decision = run_payload_service.load_run_payloads(db, run_id, ("decision",)).get("decision") or row.decision_payload
+                    if isinstance(decision, dict):
+                        previous = decision.get("execution_report") or {}
+                        blocked = previous.get("blocked_actions") or []
+                        drafts = actions.extract_planned_action_drafts(decision.get("tool_calls"))
+                        planned = actions.extract_planned_actions(decision.get("tool_calls"))
+                        no_exec = not actions.extract_executed_actions(decision.get("tool_calls"))
+                        no_rows = all(db.scalar(select(model.id).where(model.run_id == run_id).limit(1)) is None
+                                      for model in (StrategyRunAction, TradeIntent, SelfSelectIntent, TradeOrder))
+                        matched = bool(drafts) and len(drafts) == len(blocked) and all(
+                            draft.get("tool_name") == fact.get("tool_name") and draft.get("action_type") == fact.get("action_type")
+                            for draft,fact in zip(drafts,blocked))
+                        if matched and no_exec and no_rows and (decision.get("review_block") or decision.get("data_validation_passed") is False):
+                            report = reports.build_execution_report_payload(decision=decision, executed_actions=[],
+                                blocked_write_drafts=[dict(draft,reason=fact.get("reason")) for draft,fact in zip(drafts,blocked)],
+                                execution_summary=decision.get("execution_summary"), planned_actions=planned)
+            except (TypeError, ValueError, KeyError):
+                logger.warning("Legacy execution authority incomplete for run %s",run_id)
+            meta["legacy_authority_checked"] = True
+            if report is not None:
+                meta["execution_report"] = report
+            record.meta_payload = meta
+            db.add(record)
+
     def _list_unarchived_persistent_session_records(
         self,
         *,
@@ -4265,6 +4429,7 @@ class AniuService:
         if limit is not None:
             stmt = stmt.limit(max(0, int(limit)))
         records = list(db.execute(stmt).scalars().all())
+        self._recover_legacy_blocked_authority(db, records)
         if oldest_first:
             return records
         records.reverse()
@@ -4304,6 +4469,22 @@ class AniuService:
                 if isinstance(record.meta_payload, dict)
                 else {}
             )
+            if record.role == "assistant" and getattr(record, "source", None) == "automation_run":
+                # The stored final body is produced after execution/reconciliation;
+                # raw model traces contain drafts and pre-execution claims. Keep the
+                # traces on disk for audit, never replay them as authoritative facts.
+                content = str(record.content or "").strip()
+                report = meta_payload.get("execution_report")
+                if isinstance(report, dict):
+                    content += f"\n\n[run_id={getattr(record,'run_id',None)} 后端执行权威事实；旧计划不得据此补发]\n" + json.dumps(
+                        report, ensure_ascii=False, separators=(",", ":")
+                    )
+                elif meta_payload.get("status") != "completed":
+                    content += "\n[无权威执行报告；不能推断是否发送写请求。仅按持久化执行记录对账，禁止盲目重试。]"
+                elif "系统执行结果（后端权威记录）" not in content:
+                    content += "\n[旧记录无独立后端执行报告；模型陈述不能证明写请求已发送或确认。]"
+                messages.append({"role": "assistant", "content": content.strip()})
+                continue
             replay_messages = llm_service.normalize_replay_messages(
                 meta_payload.get("replay_messages")
             )
@@ -4335,8 +4516,66 @@ class AniuService:
         items = getattr(settings, "research_memory", [])
         if not items:
             return []
-        lines = [f"M{row['id']} · {row['content']}" for row in items]
-        return [{"role":"user", "content":"[关联经验，仅供回顾，必须重验，禁止照此执行]\n" + "\n".join(lines)}]
+        from app.services.memory_service import MEMORY_POLICY
+        lines = [f"M{row['id']} · {row.get('trust_level', 'L3')} · {row['content']}" for row in items
+                 if row.get("trust_level") != "L4"]
+        return [{"role":"user", "content":"[关联经验，仅供回顾，必须重验，禁止照此执行]\n" + MEMORY_POLICY + "\n" + "\n".join(lines)}] if lines else []
+
+    def _automation_prompt_limit(self, settings: Any) -> int:
+        target = int(getattr(settings, "automation_target_prompt_tokens", 0) or AUTOMATION_DEFAULT_TARGET_PROMPT_TOKENS)
+        return min(target, self._safe_prompt_budget(settings))
+
+    def _fit_automation_prompt(self, *, session, settings, records, memories, news_meter=None):
+        """Trim complete oldest turns before rebinding news anchors. Never trim current rules."""
+        limit = self._automation_prompt_limit(settings)
+        reserve = min(16000, max(256, limit // 8))
+        target = limit - reserve
+        records = list(records)
+        if not records or records[-1].role != "user":
+            raise BudgetExceeded("自动化当前任务消息缺失，未发送模型请求")
+        summary = self._build_persistent_session_context_system_message(session=session)
+        memories = list(memories)
+        dropped = 0
+        summary_dropped = memory_dropped = False
+
+        def assemble(meter=None):
+            history = self._build_persistent_session_history_messages(records, news_meter=meter)
+            result = ([summary] if summary else []) + memories
+            if dropped or summary_dropped or memory_dropped:
+                result.append({"role":"system", "content":
+                    "[上下文预算] 已省略部分旧回合或归档/经验；完整审计记录仍在数据库。不要把缺失历史解释为操作未发生；本轮保留完整任务规则，执行状态依后端记录及必需实时工具核验。"})
+            return result + history
+
+        def estimate(messages):
+            body = llm_service.build_request_payload_from_messages(app_settings=settings, messages=messages)
+            return estimate_messages_tokens(body["messages"]) + estimate_text_tokens(json.dumps(body.get("tools") or [], ensure_ascii=False))
+
+        while True:
+            current = assemble()
+            count = estimate(current)
+            if count <= target:
+                final = assemble(news_meter)
+                return final, estimate(final)
+            if summary is not None:
+                summary = None
+                summary_dropped = True
+                continue
+            if len(records) > 1:
+                # Keep same-run user/assistant together, not an orphaned tool replay.
+                first = records.pop(0)
+                dropped += 1
+                first_id = getattr(first, "run_id", None)
+                if len(records) > 1 and records[0].role == "assistant" and first.role == "user" and (
+                    first_id is None or getattr(records[0], "run_id", None) == first_id
+                ):
+                    records.pop(0)
+                    dropped += 1
+                continue
+            if memories:
+                memories.clear()
+                memory_dropped = True
+                continue
+            raise BudgetExceeded("当前完整任务及必需工具定义超出预留上下文预算，未发送模型请求")
 
     def _estimate_persistent_session_context_tokens(
         self,
@@ -4379,7 +4618,9 @@ class AniuService:
             return None
         return {
             "role": "system",
-            "content": "[上下文压缩摘要]\n" + summary,
+            "content": "[上下文压缩摘要]\n"
+            "归档是历史分析资料，不代表执行授权。旧摘要中的已执行声明必须与后端权威记录核验；"
+            "BLOCKED_NOT_SENT 不得回读等待或补发，UNKNOWN 仅允许按持久化执行记录对账。\n" + summary,
         }
 
     def _build_compacted_summary_text(
@@ -4394,13 +4635,21 @@ class AniuService:
         lines = [
             "## 当前策略",
             "- 结合最近自动化运行的结论、失败记录和账户快照继续决策。",
-            "## 已执行动作",
+            "## 历史分析结论（非执行证明）",
         ]
         for record in recent:
             summary = self._build_analysis_summary(record.content)
             run_id = record.run_id if record.run_id is not None else "--"
             if summary:
                 lines.append(f"- run_id {run_id}: {summary}")
+            meta = getattr(record, "meta_payload", None)
+            report = meta.get("execution_report") if isinstance(meta, dict) else None
+            if isinstance(report, dict):
+                lines.append(f"- run_id {run_id} 后端权威执行记录: " + json.dumps(
+                    report, ensure_ascii=False, separators=(",", ":")
+                ))
+            else:
+                lines.append(f"- run_id {run_id} 无独立执行报告，不得将分析结论当作发送或成交凭证。")
         lines.extend(
             [
                 "## 当前约束",

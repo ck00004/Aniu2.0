@@ -179,8 +179,10 @@ class ClsNewsService:
             cursors.add(cursor)
             payload = None
             for attempt in range(max_retries):
+                budget = scope.get()
+                request_timeout = min(timeout_seconds, max(0.001, budget.remaining())) if budget else timeout_seconds
                 try:
-                    response = httpx.get(url, params=page_params, timeout=timeout_seconds)
+                    response = httpx.get(url, params=page_params, timeout=request_timeout)
                     response.raise_for_status()
                     payload = response.json()
                     break

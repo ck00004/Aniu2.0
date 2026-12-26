@@ -243,11 +243,16 @@ def rank_memory(items, codes, now):
         score = (
             1 + min(3, len(symbols)) * 2 + ("重要" in tags) + ("错误" == category)
         ) / (1 + age / (7 if category == "短期" else 90))
-        if "失效" in tags or "已纠正" in tags:
-            score *= 0.05
+        level = item.get("trust_level", "L3")
+        if level == "L4" or "失效" in tags or "已纠正" in tags:
+            continue
+        if level not in {"L2", "L3"}:
+            level = "L3"
+        if level == "L2":
+            score *= 1.5
         ranked.append(
             dict(
-                id=item["id"], content=text[:350], kind=category, weight=round(score, 3)
+                id=item["id"], content=text[:350], kind=category, trust_level=level, weight=round(score, 3)
             )
         )
     return sorted(ranked, key=lambda r: r["weight"], reverse=True)[:8]

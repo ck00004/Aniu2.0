@@ -258,13 +258,19 @@ export function getBackendExecutionReport(detail: RunDetail): BackendExecutionRe
       target: getStringValue(item.target) || '',
     }))
 
+  const provenBlocked = Array.isArray(payload.blocked_not_sent) ? payload.blocked_not_sent : []
   const blockedActions = (Array.isArray(payload.blocked_actions) ? payload.blocked_actions : [])
     .filter((item): item is Record<string, unknown> => !!item && typeof item === 'object')
-    .map((item) => ({
-      toolName: getStringValue(item.tool_name) || '',
-      actionType: getStringValue(item.action_type) || '',
-      reason: getStringValue(item.reason) || '',
-    }))
+    .map((item, index) => {
+      const fact = getObjectValue(provenBlocked[index])
+      const proof = fact?.status === 'BLOCKED_NOT_SENT' && fact?.write_attempts === 0 && fact?.action === item.action_type
+      return {
+        toolName: getStringValue(item.tool_name) || '',
+        actionType: getStringValue(item.action_type) || '',
+        reason: getStringValue(item.reason) || '',
+        ...(proof ? {target: getStringValue(fact?.query) || getStringValue(fact?.order_id) || getStringValue(fact?.symbol) || '', writeAttempts: 0} : {}),
+      }
+    })
 
   const missingRequiredTools = (Array.isArray(payload.missing_required_tools)
     ? payload.missing_required_tools

@@ -20,13 +20,21 @@ def _digest(text: str) -> str:
 
 def describe(source, text, meta, at):
     """A fallback excerpt is metered, but never eligible for substitution."""
-    return {
+    block = {
         "source": source,
         "at": at.strftime("%Y-%m-%d %H:%M:%S"),
         "length": len(text),
         "checksum": _digest(text),
         "version": meta.get("diagnosis_version"),
     }
+    analysis = meta.get("analysis_text")
+    if block["version"] and isinstance(analysis, str) and analysis and text.count(analysis) == 1:
+        offset = text.index(analysis)
+        carry = meta.get("carry_length", 0)
+        block.update(analysis_offset=offset, analysis_length=len(analysis), analysis_checksum=_digest(analysis))
+        if type(carry) is int and 0 < carry < len(analysis) and carry <= 3500 and analysis[carry:].startswith("\n[本轮新增]\n"):
+            block.update(carry_length=carry, carry_checksum=_digest(analysis[:carry]))
+    return block
 
 
 def locate(content, prefetched, meta):
@@ -120,6 +128,7 @@ class NewsContext:
         # Only anchors in this actual history window can be referenced. Work from
         # newest to oldest, so each version always retains its last complete copy.
         anchors = {}
+        carries = {}
         for message, blocks in reversed(indexed_messages):
             content = message["content"]
             if not blocks or not _verified(content, blocks):
@@ -133,6 +142,7 @@ class NewsContext:
                 before = after = estimate_text_tokens(original)
                 version = block.get("version")
                 reference = None
+                key = None
                 if block.get("overview"):
                     # A short diagnosis can be copied verbatim into the overview.
                     # Preserve cache, fetch failure and other status messages.
@@ -144,14 +154,39 @@ class NewsContext:
                     r"[0-9a-f]{64}", version
                 ):
                     key = (source, block["at"][:10], version)
-                    if key not in anchors:
-                        anchors[key] = block["at"]
-                    else:
+                    if key in anchors:
                         target = anchors[key]
                         reference = f"[{LABELS[source]} {block['at']} 诊断同后文 {target[11:]}，见该轮全文]"
-                if reference and estimate_text_tokens(reference) < before:
-                    content = content[:start] + reference + content[end:]
-                    after = estimate_text_tokens(reference)
+                replacement = reference
+                # A later incremental block carries a literal suffix of an older
+                # diagnostic. Replace only an exactly verified occurrence within
+                # the generated diagnosis, never a user's task or another feed.
+                if not reference and not block.get("overview") and isinstance(version, str):
+                    off, length = block.get("analysis_offset"), block.get("analysis_length")
+                    valid_span = (type(off) is int and type(length) is int and 0 <= off < len(original)
+                                  and 0 < length <= len(original)-off
+                                  and _digest(original[off:off+length]) == block.get("analysis_checksum"))
+                    lane = (source, block["at"][:10])
+                    if valid_span:
+                        analysis = original[off:off+length]
+                        for carry, target in carries.get(lane, []):
+                            if analysis.count(carry) == 1:
+                                note = f"[{LABELS[source]} 原诊断重复节选，见后文 {target[11:]} 的历史承接；不代表当前有效性]"
+                                if estimate_text_tokens(note) < estimate_text_tokens(carry):
+                                    at = off + analysis.index(carry)
+                                    replacement = original[:at] + note + original[at+len(carry):]
+                                    break
+                        # Only unchanged anchors are eligible; a reference must
+                        # always point to literal content retained in this window.
+                        size = block.get("carry_length")
+                        if (replacement is None and type(size) is int and 0 < size < len(analysis)
+                                and _digest(analysis[:size]) == block.get("carry_checksum")):
+                            carries.setdefault(lane, []).append((analysis[:size], block["at"]))
+                if replacement and estimate_text_tokens(replacement) < before:
+                    content = content[:start] + replacement + content[end:]
+                    after = estimate_text_tokens(replacement)
+                elif key is not None and key not in anchors:
+                    anchors[key] = block["at"]
                 old_before, old_after = weights.get(source, (0, 0))
                 weights[source] = (before + old_before, after + old_after)
             message["content"] = content

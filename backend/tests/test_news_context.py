@@ -119,6 +119,7 @@ def test_six_scheduled_runs_retain_one_copy_per_source_and_meter_api(api, monkey
     assert revised["stages"]["cls"]["tokens"] == 321
     assert revised["news"]["sources"]["jin10"]["references"] == 6
     assert revised["news"]["sources"]["cls"]["references"] == 5
+    assert any("CLS 旧版本证据已失效" in m["content"] for m in captured[-1])
     assert sum(m["content"].count(DIAGNOSIS) for m in captured[-1]) == 3
 
 
@@ -304,3 +305,23 @@ def test_incomplete_or_failed_news_is_metered_but_never_substituted(
     budget.news.observe(messages)
     counts = budget.report()["news"]["sources"]["jin10"]
     assert counts["before"] == counts["after"] > 0 and counts["saved"] == 0
+
+
+def test_incremental_carry_compacts_only_exact_anchored_same_feed_span():
+    from app.services.runs.news_context import describe, locate
+    carry = "共享历史证据，仅属过去诊断。" * 90
+    def record(source, time, text, version, carry_length=0):
+        body = "[新闻诊断]\n" + text
+        meta = {"diagnosis_version": version, "analysis_text":text, "carry_length":carry_length}
+        msg = "任务及规则与" + carry + "\n\n" + body
+        block = describe(source, body, meta, time)
+        return SimpleNamespace(role="user", source="automation_run", content=msg,
+            meta_payload={"news_blocks":locate(msg,body,{"news_blocks":[block]})})
+    old = record("jin10", NOW, "独立旧证据\n" + carry, "a"*64)
+    other = record("cls", NOW, "CLS证据\n"+carry, "b"*64)
+    current = record("jin10", NOW+timedelta(minutes=1), carry+"\n[本轮新增]\n新增证据", "c"*64, len(carry))
+    messages = aniu_service._build_persistent_session_history_messages([old,other,current])
+    assert messages[0]["content"].count(carry) == 1 and "见后文" in messages[0]["content"]
+    assert "独立旧证据" in messages[0]["content"] and other.content == messages[1]["content"]
+    assert current.content == messages[2]["content"] and "新增证据" in messages[2]["content"]
+    assert aniu_service._build_persistent_session_history_messages([old])[0]["content"] == old.content

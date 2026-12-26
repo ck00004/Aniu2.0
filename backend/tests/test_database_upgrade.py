@@ -97,7 +97,7 @@ def test_backup_includes_uncheckpointed_wal_and_legacy_upgrade_is_idempotent(leg
     with closing(sqlite3.connect(legacy_db)) as c:
         assert c.execute(
             "SELECT version FROM schema_migrations ORDER BY id"
-        ).fetchall() == [("2.0.0",), ("2.0.1",), ("2.1.0",)]
+        ).fetchall() == [("2.0.0",), ("2.0.1",), ("2.1.0",), ("2.1.1",)]
         assert c.execute(
             "SELECT name,run_type,task_prompt FROM strategy_schedules ORDER BY id"
         ).fetchall() == [
@@ -355,7 +355,7 @@ def test_upgrade_201_once_and_retain_research(legacy_db):
             DROP TABLE event_reviews;
             DROP TABLE replay_records;
             DROP TABLE market_observations;
-            DELETE FROM schema_migrations WHERE version='2.1.0';
+            DELETE FROM schema_migrations WHERE version IN ('2.1.0','2.1.1');
             UPDATE schema_meta SET value='2.0.1' WHERE key='schema_version';
             PRAGMA user_version=20001;
             INSERT OR REPLACE INTO research_config(id,options) VALUES(1,'{"collaborate":false}');
@@ -367,10 +367,37 @@ def test_upgrade_201_once_and_retain_research(legacy_db):
     with closing(sqlite3.connect(legacy_db)) as db:
         assert db.execute(
             "SELECT previous,version FROM schema_migrations ORDER BY id DESC LIMIT 1"
-        ).fetchone() == ("2.0.1", "2.1.0")
+        ).fetchone() == ("2.1.0", "2.1.1")
         assert (
             db.execute("SELECT options FROM research_config WHERE id=1").fetchone()[0]
             == '{"collaborate":false}'
         )
         for table in ("event_reviews", "market_observations", "replay_records"):
             assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+
+
+def test_210_to_211_migration_preserves_prompt_switches_and_defaults_memory(legacy_db):
+    init_db()
+    with closing(sqlite3.connect(legacy_db)) as db:
+        db.executescript("""
+            DROP TABLE news_preparation_records;
+            ALTER TABLE strategy_schedules DROP COLUMN retry_deadline_at;
+            ALTER TABLE memory_items DROP COLUMN trust_level;
+            ALTER TABLE memory_items DROP COLUMN review_evidence;
+            INSERT INTO memory_items(content,reason,version) VALUES('历史经验不能自动变规则','原始依据',3);
+            UPDATE app_settings SET trade_enabled=1;
+            UPDATE strategy_schedules SET enabled=1;
+            DELETE FROM schema_migrations WHERE version='2.1.1';
+            UPDATE schema_meta SET value='2.1.0' WHERE key='schema_version';
+            PRAGMA user_version=20100;
+        """)
+    before=snapshot(legacy_db); n=len(backups(legacy_db))
+    init_db(); init_db()
+    assert len(backups(legacy_db))==n+1
+    assert snapshot(legacy_db)[0]==20101
+    assert any(snapshot(p)==before for p in backups(legacy_db))
+    with closing(sqlite3.connect(legacy_db)) as db:
+        assert db.execute("SELECT system_prompt,trade_enabled FROM app_settings").fetchone()==("第九节保留",1)
+        assert db.execute("SELECT count(*) FROM strategy_schedules WHERE enabled=1").fetchone()==(2,)
+        assert db.execute("SELECT content,reason,version,trust_level FROM memory_items").fetchone()==("历史经验不能自动变规则","原始依据",3,"L3")
+        assert db.execute("PRAGMA foreign_key_check").fetchone() is None

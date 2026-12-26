@@ -197,7 +197,16 @@ class Feed:
                 .limit(12)
             ).all()
             reviews = states(db, recent, self.cutoff)
+            inactive = (NewsEvent.feed == self.feed, NewsEvent.day == self.day, NewsEvent.active.is_(False))
+            invalidated = list(db.scalars(select(NewsEvent.id).where(*inactive).order_by(NewsEvent.id.desc()).limit(200)))
+            invalidated_total = int(db.scalar(select(func.count()).where(*inactive)) or 0)
             meta.update(
+                invalidated_ids=invalidated,
+                invalidated_total=invalidated_total,
+                feed_revision=self.revision,
+                feed_id=self.feed,
+                feed_profile=self.profile,
+                feed_day=self.day,
                 new_count=added - corrections,
                 revised_count=corrections,
                 analyzed_count=len(rows),
