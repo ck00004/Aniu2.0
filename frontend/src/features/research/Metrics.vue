@@ -1,4 +1,35 @@
 <template>
+  <section v-if="usage.context_rounds?.length" class="rd-surface context-report">
+    <div class="rd-row">
+      <h2>主模型逐轮上下文</h2>
+      <span class="rd-tag">已发送 {{summary.sent}} 次</span>
+      <span :class="summary.blocked ? 'rd-warn' : 'rd-muted'">已拦截 {{summary.blocked}} 次</span>
+      <strong class="rd-right">{{summary.estimated?'约 ':''}}{{summary.total.toLocaleString()}} Token</strong>
+    </div>
+    <p v-if="summary.mismatch" class="rd-warn">逐轮统计与主模型汇总不一致，请核对回执。此处沿用主模型汇总。</p>
+    <small>主模型消耗已计入运行总量。输入与工具摘录均为估算，未发送的请求不计消耗。展开可核对每条消息。</small>
+    <details v-for="(r,i) in usage.context_rounds" :key="i" :open="r.status==='blocked'">
+      <summary>
+        <span :class="{'rd-warn':r.reason}">第 {{i+1}} 轮 · {{roundStatus(r)}}</span>
+        <span>输入 {{r.input.toLocaleString()}} / {{r.limit.toLocaleString()}}</span>
+        <span>消耗 {{r.tokens==null?'—':(r.estimated?'约 ':'')+r.tokens.toLocaleString()}}</span>
+      </summary>
+      <p>工具定义 {{r.definitions.toLocaleString()}} · 消息 {{(r.input-r.definitions).toLocaleString()}}
+        <span v-if="r.remaining!=null"> · 已用 {{r.used?.toLocaleString()}} · 并发预留 {{r.reserved?.toLocaleString()}} · 总预算剩余 {{r.remaining.toLocaleString()}}</span>
+      </p>
+      <div class="context-scroll">
+        <table>
+          <thead><tr><th>角色或工具 / 调用编号</th><th>精简前</th><th>精简后</th><th>展示 / 收到</th><th>去重 / 无效 / 省略</th></tr></thead>
+          <tbody><tr v-for="(m,j) in r.messages" :key="j">
+            <td>{{m.tool||m.role}}<small v-if="m.call_id">{{m.call_id}}</small></td>
+            <td>{{m.before.toLocaleString()}}</td><td>{{m.after.toLocaleString()}}</td>
+            <td>{{m.shown==null?'—':m.shown+' / '+m.received}}</td>
+            <td>{{m.shown==null?'—':[m.duplicates,m.invalid,m.omitted].join(' / ')}}</td>
+          </tr></tbody>
+        </table>
+      </div>
+    </details>
+  </section>
   <NewsUsage :usage="usage"/>
   <section class="rd-surface">
     <div class="rd-row"><h2>运行消耗</h2><small>含资讯预处理和后续复核，约数表示缺少完整用量回执。</small></div>
@@ -23,11 +54,22 @@
   </section>
 </template>
 <script setup lang="ts">
+import {contextSummary,roundStatus} from './contextUsage'
 import {computed} from 'vue'
 import NewsUsage from './NewsUsage.vue'
 import type {Usage} from './types'
 import {label} from './display'
 const eventNames:Record<string,string>={tool:'调用工具',start:'请求',done:'完成',failed:'失败'}
 const props=defineProps<{usage:Usage}>()
+const summary=computed(()=>contextSummary(props.usage))
 const maximum=computed(()=>Math.max(1,...Object.values(props.usage.stages).map(s=>s.ms)))
 </script>
+
+<style scoped>
+.context-report { min-width:0 }
+.context-report summary span { display:inline-block; margin-right:20px; line-height:1.9; font-variant-numeric:tabular-nums }
+.context-scroll { overflow:auto; max-height:360px }
+.context-scroll table { min-width:570px }
+.context-scroll td:first-child { max-width:240px }
+.context-scroll small { display:block }
+</style>

@@ -159,7 +159,10 @@ class NewsContext:
                 elif isinstance(version, str) and re.fullmatch(
                     r"[0-9a-f]{64}", version
                 ):
-                    key = (source, block["at"][:10], version)
+                    # A reused version must still address the same literal
+                    # diagnosis, day, feed revision and independent source.
+                    proof = block.get("analysis_checksum") or block["checksum"]
+                    key = (source, block["at"][:10], version, str(block.get("feed_revision")), str(proof))
                     if key in anchors:
                         target = anchors[key]
                         reference = f"[{LABELS[source]} {block['at']} 诊断同后文 {target[11:]}，见该轮全文]"

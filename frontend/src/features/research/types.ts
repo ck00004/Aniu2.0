@@ -22,7 +22,24 @@ export interface NewsInput {
   saved: number
   references: number
 }
+export interface ContextRound {
+  status:'blocked'|'sent'|'failed'|'done'
+  reason?:string|null
+  definitions:number
+  input:number
+  limit:number
+  remaining?:number
+  used?:number
+  reserved?:number
+  estimated?:boolean
+  tokens?:number
+  messages:{
+    role:string, tool?:string, call_id?:string, before:number, after:number,
+    shown?:number, received?:number, omitted?:number, invalid?:number, duplicates?:number
+  }[]
+}
 export interface Usage {
+  context_rounds?: ContextRound[]
   preparation_seconds?: number
   preparation_stage?: 'warm' | 'slot'
   news?: { requests: number, sources: Partial<Record<'jin10' | 'cls', NewsInput>> }
@@ -76,6 +93,7 @@ export interface Regime {
 }
 export interface RegimeHistory {rows:Regime[],validation:{phase:string,count:number,mean:number,positive:number}[]}
 export interface RecordDetail {
+  slot?:{schedule_id:number,original_due?:string|null,retry:number,prior_run?:number,deadline:string}
   dossiers?: {id:string,action:string,symbol:string,quantity:number,reason:string,evidence_ids:string[],review_refs:string[],status:string}[]
   tracking?: Record<string,{origin?:{plan:string,run:number,time:string,price:number,remaining:number,reason:string,evidence:string[]}[], held_days?:number,since:string,days:number,initial?:Idea,latest?:Idea,peak:number|null,trough:number|null,next_check:string,timeline:{run:number,time:string,stance:string,ratio:number|null,volume:number}[]}>
   run_id: number, options: Options, model: string, profile: string, answer?: string, plan_id?: string,

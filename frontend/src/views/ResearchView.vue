@@ -109,6 +109,8 @@
             </article>
           </div>
         </section>
+        <small v-if="d.slot" class="rd-muted">定时计划 #{{d.slot.schedule_id}} · 原时段 {{d.slot.original_due?formatTime(d.slot.original_due):'未知'}} · 第 {{d.slot.retry+1}} 次尝试
+          <span v-if="d.slot.prior_run"> · 上次运行 #{{d.slot.prior_run}}</span> · 截止 {{formatTime(d.slot.deadline)}}</small>
         <Metrics :usage="d.usage"/>
       </template>
       <Strategy v-else-if="tab==='study'" :record="d"/>

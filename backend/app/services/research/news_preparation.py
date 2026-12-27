@@ -7,29 +7,30 @@ Prepared text stays in-process; costs and failures are durable and counted once.
 
 from __future__ import annotations
 
+import logging
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from threading import Event, Lock, Thread
 from time import monotonic
 from types import SimpleNamespace
-import logging
 
-from sqlalchemy import select, func, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import get_settings
 from app.db.database import session_scope
 from app.db.models import (
     AppSettings,
-    NewsPreparationRecord,
     NewsEvent,
+    NewsPreparationRecord,
     StrategySchedule,
 )
+from app.services.runs.sources import merge_prefetched_contexts
 from app.services.service_values import SHANGHAI_TZ, _assume_utc
+
 from .budget import Budget, scope
 from .events import digest
 from .team import options_for
-from app.services.runs.sources import merge_prefetched_contexts
 
 log = logging.getLogger(__name__)
 LEAD_SECONDS = 120
@@ -141,6 +142,7 @@ class NewsPreparationService:
         self.attempted = {}
         self.recent_seconds = {}
         self.active = False
+        self.inflight = None
 
     def start(self):
         if self.thread and self.thread.is_alive():
@@ -158,32 +160,79 @@ class NewsPreparationService:
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=2)
 
-    def _select_slot(self, now):
+    @staticmethod
+    def _profile_for(db):
         env = get_settings()
+        saved = db.scalar(select(AppSettings).limit(1))
+        if saved is None:
+            return None
+        options = options_for(db)
+        settings = SimpleNamespace(
+            **{
+                k: getattr(saved, k, None)
+                for k in RELEVANT
+                if not k.endswith("_news_limit")
+            },
+            llm_api_key=saved.llm_api_key,
+            timeout_seconds=options.seconds,
+            jin10_news_limit=env.jin10_news_limit,
+            cls_news_limit=env.cls_news_limit,
+            jin10_api_timeout_seconds=env.jin10_api_timeout_seconds,
+            cls_api_timeout_seconds=env.cls_api_timeout_seconds,
+        )
+        settings.jin10_api_base_url = saved.jin10_api_base_url or env.jin10_api_base_url
+        settings.cls_api_base_url = saved.cls_api_base_url or env.cls_api_base_url
+        if not configured(settings):
+            return None
+        return settings, options
+
+    def defer_retry(self, db, sid, due, deadline, now):
+        """Yield a scheduler tick without reserving the run lock or shifting a slot."""
+        if not self.active or self.stop_event.is_set() or now < due:
+            return False
+        info = self._profile_for(db)
+        if not info:
+            return False
+        settings, options = info
+        limit = min(
+            due + timedelta(seconds=min(90, options.max_age // 2)),
+            deadline - timedelta(seconds=15),
+        )
+        if (
+            now >= limit
+            or due.astimezone(SHANGHAI_TZ).date() != now.astimezone(SHANGHAI_TZ).date()
+        ):
+            return False
+        key = (profile(settings, options), f"{sid}:{due.isoformat()}:slot")
+        with self.lock:
+            # A completed, failed or partial attempt is final for this slot.
+            # Let the ordinary consume() and execution checks enforce freshness.
+            if key in self.attempted and key != self.inflight:
+                return False
+            if self.inflight and key != self.inflight:
+                return False
+            saved = self.cache
+        if (
+            saved
+            and saved[0] == key[0]
+            and saved[5] == "ready"
+            and 0 <= (now - saved[1]).total_seconds() < options.max_age
+        ):
+            local = now.astimezone(SHANGHAI_TZ)
+            if saved[1].astimezone(
+                SHANGHAI_TZ
+            ).date() == local.date() and self.current_lanes(saved[4], settings) == set(
+                configured(settings)
+            ):
+                return False
+        return True
+
+    def _select_slot(self, now):
         with session_scope() as db:
-            saved = db.scalar(select(AppSettings).limit(1))
-            if saved is None:
+            info = self._profile_for(db)
+            if not info:
                 return None
-            options = options_for(db)
-            settings = SimpleNamespace(
-                **{
-                    k: getattr(saved, k, None)
-                    for k in RELEVANT
-                    if not k.endswith("_news_limit")
-                },
-                llm_api_key=saved.llm_api_key,
-                timeout_seconds=options.seconds,
-                jin10_news_limit=env.jin10_news_limit,
-                cls_news_limit=env.cls_news_limit,
-                jin10_api_timeout_seconds=env.jin10_api_timeout_seconds,
-                cls_api_timeout_seconds=env.cls_api_timeout_seconds,
-            )
-            settings.jin10_api_base_url = (
-                saved.jin10_api_base_url or env.jin10_api_base_url
-            )
-            settings.cls_api_base_url = saved.cls_api_base_url or env.cls_api_base_url
-            if not configured(settings):
-                return None
+            settings, options = info
             candidates = []
             fingerprint = profile(settings, options)
             # Incremental sources can warm their checkpoint ahead of a slow slot.
@@ -213,9 +262,18 @@ class NewsPreparationService:
                 ):
                     continue
                 delta = (due - now).total_seconds()
-                if -300 <= delta <= lead:
+                slot_lead = (
+                    min(LEAD_SECONDS, max(5, options.max_age // 3))
+                    if due == retry
+                    else lead
+                )
+                if -300 <= delta <= slot_lead:
                     candidates.append((due, row.id, "slot"))
-                elif options.incremental and lead < delta <= warm and elapsed >= lead:
+                elif (
+                    options.incremental
+                    and slot_lead < delta <= warm
+                    and elapsed >= lead
+                ):
                     candidates.append((due, row.id, "warm"))
             for due, sid, stage_name in sorted(candidates):
                 key = (fingerprint, f"{sid}:{due.isoformat()}:{stage_name}")
@@ -259,7 +317,9 @@ class NewsPreparationService:
             self.attempted = {
                 item: stamp for item, stamp in self.attempted.items() if stamp >= cutoff
             }
-            self.attempted[key] = at.timestamp()
+            with self.lock:
+                self.inflight = key
+                self.attempted[key] = at.timestamp()
             with session_scope() as db:
                 row = NewsPreparationRecord(
                     started_at=at.astimezone(timezone.utc),
@@ -311,6 +371,8 @@ class NewsPreparationService:
             with self.lock:
                 self.cache = (key[0], at, pid, context, deepcopy(meta), state, duration)
         finally:
+            with self.lock:
+                self.inflight = None
             self.collection.release()
 
     @staticmethod

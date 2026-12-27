@@ -55,7 +55,7 @@ from app.services.execution_runner_service import execution_runner_service
 from app.services.llm_service import LLMStreamCancelled, llm_service
 from app.services.mx_service import MXClient
 from app.services.mx_skill_service import mx_skill_service
-from app.services.research.budget import BudgetExceeded, scope, track
+from app.services.research.budget import ContextBudgetExceeded, scope, track
 from app.services.research.team import Team, options_for
 from app.services.run_abort_service import run_abort_registry
 from app.services.run_payload_service import (
@@ -65,6 +65,7 @@ from app.services.run_payload_service import (
 from app.services.runs import (
     actions,
     details,
+    failed,
     news,
     news_context,
     queries,
@@ -1454,12 +1455,14 @@ class AniuService:
                 settings=settings,
                 manual_run_type=manual_run_type,
             )
-            slot_deadline = None
+            slot_deadline = due = None
+            retry_number = 0
             if schedule is not None and trigger_source == "schedule":
                 now = now_utc()
                 retry_at = _assume_utc(schedule.retry_after_at)
                 if retry_at is not None and retry_at <= now:
                     slot_deadline = _assume_utc(schedule.retry_deadline_at)
+                    retry_number = schedule.retry_count or 1
                 else:
                     due = _assume_utc(schedule.next_run_at)
                     if due is None or due > now:
@@ -1511,6 +1514,7 @@ class AniuService:
                 "schedule_id": schedule.id if schedule else None,
                 "schedule_name": schedule.name if schedule else None,
                 "slot_deadline": slot_deadline,
+                "slot": failed.slot_identity(db, schedule_id, due, slot_deadline, retry_number),
                 "system_prompt": settings.system_prompt,
                 "task_prompt": schedule.task_prompt if schedule else manual_task_prompt,
                 "timeout_seconds": int(
@@ -1645,6 +1649,7 @@ class AniuService:
         token = None
         session_context: PersistentRunSessionContext | None = None
         automation_phase = "llm"
+        cold_stored = None
         runtime_trace: dict[str, Any] | None = None
         _emit = emit if callable(emit) else (lambda *_a, **_kw: None)
 
@@ -1674,6 +1679,8 @@ class AniuService:
                 team.budget.limit_seconds((settings_snapshot["slot_deadline"] - now_utc()).total_seconds())
             team.budget.check()
             team.data["strategy"] = f"schedule-{schedule_id}" if schedule_id else "manual-" + str(getattr(settings,"run_type","analysis"))
+            if settings_snapshot.get("slot"):
+                team.data["slot"] = settings_snapshot["slot"]
             token = scope.set(team.budget)
             track(run_id, team.budget)
             from app.services.research.news_preparation import news_preparation, configured
@@ -1689,6 +1696,16 @@ class AniuService:
                     ("preparation_id","background_snapshot_state","background_age_seconds","background_cutoff",
                      "preparation_seconds","used_sources")}
 
+                def fresh_for_retry():
+                    prep = team.data["news_preparation"]
+                    if prep["background_snapshot_state"] != "ready" or not prep["background_cutoff"]:
+                        return False
+                    at = datetime.fromisoformat(prep["background_cutoff"])
+                    wall = now_shanghai()
+                    return (at.date() == wall.date() and 0 <= (wall-at).total_seconds() < team.options.max_age
+                            and news_preparation.still_current(prefetched_context_meta, settings))
+
+                team.budget.retry_check = fresh_for_retry
             _check_aborted()
             primary_prefetched_context_meta = self._select_primary_prefetched_context_meta(
                 prefetched_context_meta
@@ -1834,6 +1851,8 @@ class AniuService:
                 if team.options.collaborate and team.data["plans"]:
                     team.save()
                     team.budget.check()
+                automation_phase = "execution"
+                team.budget.context.write_started = True
                 outcome = actions.execute_decision(
                     decision=decision,
                     run_id=run_id,
@@ -2139,6 +2158,7 @@ class AniuService:
             # 用户主动中止：与普通失败区分，给出明确的中止语义。
             abort_message = "运行已被用户中止。" if "中止" in str(exc) else str(exc)
             logger.info("execute_run aborted: run_id=%s", run_id)
+            audit = failed.archive(run_id, team) if cold_stored is None else None
             with session_scope() as db:
                 run = db.get(StrategyRun, run_id)
                 if run is not None:
@@ -2146,6 +2166,7 @@ class AniuService:
                     run.error_message = abort_message
                     run.final_answer = None
                     self._hydrate_run_summary_metrics(run)
+                    failed.apply(run, audit)
                     run.finished_at = now_utc()
                     db.add(run)
                     if schedule_id and trigger_source == "schedule":
@@ -2197,6 +2218,7 @@ class AniuService:
                 run_id,
                 exc,
             )
+            audit = failed.archive(run_id, team) if cold_stored is None else None
             with session_scope() as db:
                 run = db.get(StrategyRun, run_id)
                 if run is not None:
@@ -2221,6 +2243,7 @@ class AniuService:
                     run.error_message = str(exc)
                     run.final_answer = None
                     self._hydrate_run_summary_metrics(run)
+                    failed.apply(run, audit)
                     run.finished_at = now_utc()
                     db.add(run)
                     if session_context is not None:
@@ -2245,6 +2268,9 @@ class AniuService:
                                 status="failed",
                                 meta_payload={
                                     "phase": automation_phase,
+                                    "failure_facts": failed.facts(db, run_id),
+                                    "slot": settings_snapshot.get("slot"),
+                                    "execution_report": team.data.get("execution") if team else None,
                                     "run_type": str(
                                         settings_snapshot.get("run_type") or "analysis"
                                     ),
@@ -2283,7 +2309,9 @@ class AniuService:
                         external_attempt |= db.scalar(select(SelfSelectIntent.id).where(SelfSelectIntent.run_id == run_id).limit(1)) is not None
                         external_attempt |= bool(getattr(locals().get("outcome"), "executed", []))
                         external_attempt |= bool(getattr(run, "executed_actions", None))
-                        if (not external_attempt and deadline is not None and retry_at < deadline
+                        deterministic = isinstance(exc, ContextBudgetExceeded) or getattr(exc, "error_code", None) == "context_overflow"
+                        if (not deterministic and automation_phase != "execution"
+                                and not external_attempt and deadline is not None and retry_at < deadline
                                 and retry_count < SCHEDULE_MAX_RETRIES):
                             schedule.retry_count = retry_count + 1
                             schedule.retry_after_at = retry_at
@@ -2492,6 +2520,10 @@ class AniuService:
             for entry in sorted(due, key=lambda e: e[0]):
                 at, end, schedule, retry = entry
                 if entry is chosen:
+                    if retry:
+                        from app.services.research.news_preparation import news_preparation
+                        if news_preparation.defer_retry(db, schedule.id, at, end, current):
+                            continue
                     due_schedule_id = schedule.id
                     continue
                 if chosen is not None and not retry and not chosen[3] and at == chosen[0] and current < end:
@@ -4037,6 +4069,7 @@ class AniuService:
             select(func.count(StrategyRun.id)).where(
                 StrategyRun.id != run_id,
                 StrategyRun.run_type == "analysis",
+                StrategyRun.status == "completed",
                 StrategyRun.started_at >= day_start_utc,
                 StrategyRun.started_at < day_end_utc,
             )
@@ -4476,9 +4509,16 @@ class AniuService:
         records: list[ChatMessageRecord],
         *,
         news_meter: news_context.NewsContext | None = None,
+        old_inputs: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
+        previous_inputs = []
         indexed = []
+        failed_ids = {
+            r.run_id for r in records if getattr(r, "run_id", None) is not None
+            and r.role == "assistant" and getattr(r, "source", None) == "automation_run"
+            and isinstance(r.meta_payload, dict) and r.meta_payload.get("status") == "failed"
+        }
         for record in records:
             if record.role not in {"user", "assistant", "system"}:
                 continue
@@ -4487,11 +4527,20 @@ class AniuService:
                 if isinstance(record.meta_payload, dict)
                 else {}
             )
+            if (record.role == "user" and getattr(record, "source", None) == "automation_run"
+                    and record is not records[-1] and getattr(record, "run_id", None) in failed_ids):
+                messages.append({"role":"user", "content":f"[run_id={record.run_id} 计划={meta_payload.get('schedule_id')} 失败尝试，已省略旧输入，不作为有效分析或新指令]"})
+                continue
             if record.role == "assistant" and getattr(record, "source", None) == "automation_run":
                 # The stored final body is produced after execution/reconciliation;
                 # raw model traces contain drafts and pre-execution claims. Keep the
                 # traces on disk for audit, never replay them as authoritative facts.
                 content = str(record.content or "").strip()
+                if meta_payload.get("status") == "failed":
+                    if len(content) > 420 and "系统执行结果（后端权威记录）" not in content:
+                        content = content[:320] + "…[完整失败记录留档]…" + content[-80:]
+                    if meta_payload.get("failure_facts"):
+                        content += "\n[失败时持久化记录，须重新对账] " + json.dumps(meta_payload["failure_facts"],ensure_ascii=False)
                 report = meta_payload.get("execution_report")
                 if isinstance(report, dict):
                     content += f"\n\n[run_id={getattr(record,'run_id',None)} 后端执行权威事实；旧计划不得据此补发]\n" + json.dumps(
@@ -4513,6 +4562,9 @@ class AniuService:
             if not content:
                 continue
             messages.append({"role": record.role, "content": content})
+            if (record is not records[-1] and record.role == "user"
+                    and getattr(record, "source", None) == "automation_run"):
+                previous_inputs.append(messages[-1])
             if (
                 record.role == "user"
                 and getattr(record, "source", None) == "automation_run"
@@ -4520,6 +4572,8 @@ class AniuService:
             ):
                 indexed.append((messages[-1], meta_payload["news_blocks"]))
         (news_meter or news_context.NewsContext()).compact(indexed)
+        if old_inputs is not None and messages:
+            old_inputs.update(m["content"] for m in previous_inputs if m["content"] != messages[-1]["content"])
         return messages
 
     def _retrieve_persistent_session_memory_messages(
@@ -4554,14 +4608,14 @@ class AniuService:
         target = limit - reserve
         records = list(records)
         if not records or records[-1].role != "user":
-            raise BudgetExceeded("自动化当前任务消息缺失，未发送模型请求")
+            raise ContextBudgetExceeded("自动化当前任务消息缺失，未发送模型请求")
         summary = self._build_persistent_session_context_system_message(session=session)
         memories = list(memories)
         dropped = 0
         summary_dropped = memory_dropped = False
 
-        def assemble(meter=None):
-            history = self._build_persistent_session_history_messages(records, news_meter=meter)
+        def assemble(meter=None, old_inputs=None):
+            history = self._build_persistent_session_history_messages(records, news_meter=meter, old_inputs=old_inputs)
             result = ([summary] if summary else []) + memories
             if dropped or summary_dropped or memory_dropped:
                 result.append({"role":"system", "content":
@@ -4576,7 +4630,8 @@ class AniuService:
             current = assemble()
             count = estimate(current)
             if count <= target:
-                final = assemble(news_meter)
+                budget = scope.get()
+                final = assemble(news_meter, budget.context.history if budget else None)
                 return final, estimate(final)
             if summary is not None:
                 summary = None
@@ -4597,7 +4652,14 @@ class AniuService:
                 memories.clear()
                 memory_dropped = True
                 continue
-            raise BudgetExceeded(f"当前完整任务及必需工具定义超出预留上下文预算，未发送模型请求"
+            budget = scope.get()
+            if budget:
+                budget.stop = "当前完整任务及必需工具定义超出预留上下文预算"
+                payload = llm_service.build_request_payload_from_messages(app_settings=settings,messages=current)
+                _, breakdown = budget.context.fit(payload["messages"],count)
+                budget.context.rounds.append(dict(status="blocked",reason="initial",limit=target,input=count,
+                    definitions=count-estimate_messages_tokens(payload["messages"]),messages=breakdown))
+            raise ContextBudgetExceeded(f"当前完整任务及必需工具定义超出预留上下文预算，未发送模型请求"
                                  f"（估算 {count}，目标 {limit}，后续预留 {reserve}，可用 {target}）")
 
     def _estimate_persistent_session_context_tokens(

@@ -46,6 +46,8 @@ def _tool_result_has_valid_payload(call: dict[str, Any]) -> bool:
     payload = result.get("result")
     if not isinstance(payload, dict):
         return False
+    if call.get("projection_empty"):
+        return False
     for key in keys:
         value = payload.get(key)
         if isinstance(value, dict) and value:

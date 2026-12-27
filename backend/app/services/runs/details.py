@@ -14,6 +14,9 @@ RAW_TOOL_PREVIEW_MAX_CHARS = 6000
 
 
 def hydrate_run_summary_metrics(run: StrategyRun) -> None:
+    if getattr(run, "status", None) == "failed" and getattr(run, "total_tokens", None) is not None:
+        # No final answer on a failed run. Keep the durable transport counters.
+        return
     token_usage = get_run_token_usage(run)
     run.api_call_count = count_run_api_calls(run)
     run.executed_trade_count = count_executed_actions(run)

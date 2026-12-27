@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from threading import Lock
 from time import monotonic
-from typing import Literal, Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.services.token_estimator import estimate_messages_tokens, estimate_text_tokens
 from app.services.runs.news_context import NewsContext
+from app.services.runs.tool_context import MainContext
+from app.services.token_estimator import estimate_messages_tokens, estimate_text_tokens
 
 
 class ShadowSpec(BaseModel):
@@ -45,6 +48,10 @@ class BudgetExceeded(RuntimeError):
     pass
 
 
+class ContextBudgetExceeded(BudgetExceeded):
+    """A deterministic refusal. Retrying the entire schedule cannot resolve it."""
+
+
 scope: ContextVar[Budget | None] = ContextVar("agent_budget", default=None)
 role: ContextVar[str] = ContextVar("agent_role", default="strategy")
 
@@ -65,6 +72,8 @@ class Budget:
         self.deadline = self.start + options.seconds
         self.snapshot_start = None
         self.prompt_limit = None
+        self.context = MainContext()
+        self.retry_check = None
         self.snapshot_validator = None
         self.market_validator = None
         self.lock = Lock()
@@ -94,7 +103,9 @@ class Budget:
 
     def remaining(self):
         self.check()
-        return max(0.0, min(self.deadline, self.start + self.options.seconds) - monotonic())
+        return max(
+            0.0, min(self.deadline, self.start + self.options.seconds) - monotonic()
+        )
 
     def before_execution(self):
         self.check()
@@ -103,7 +114,10 @@ class Budget:
             self.stop = "后台资讯版本已改变，写操作需重新研究"
         if self.market_validator is not None:
             self.stop = self.stop or self.market_validator()
-        if self.snapshot_start is not None and monotonic() - self.snapshot_start >= self.options.max_age:
+        if (
+            self.snapshot_start is not None
+            and monotonic() - self.snapshot_start >= self.options.max_age
+        ):
             self.stop = self.stop or "研究快照超过有效期，需重新核验"
         self.check()
 
@@ -142,26 +156,95 @@ class Budget:
         )
         self.events = self.events[-200:]
 
+    def main_active(self):
+        return role.get() == "strategy" and self.prompt_limit is not None
+
+    def recover_context(self, body):
+        """One smaller read-only provider retry. No tool or run is replayed."""
+        ctx = self.context
+        if (
+            ctx.recovered
+            or ctx.write_started
+            or self.stop
+            or (
+                self.snapshot_start is not None
+                and monotonic() - self.snapshot_start >= self.options.max_age
+            )
+            or (self.retry_check and not self.retry_check())
+            or (self.market_validator and self.market_validator())
+            or (self.snapshot_validator and not self.snapshot_validator())
+        ):
+            return False
+        self.check()
+        original = estimate_messages_tokens(body["messages"])
+        reduced, _ = ctx.fit(body["messages"], original * 3 // 4)
+        if estimate_messages_tokens(reduced) >= original:
+            return False
+        ctx.recovered = True
+        body["messages"][:] = reduced
+        return True
+
     def transport(self, send, **kwargs):
-        import json
 
         body = kwargs["payload"]
-        estimate = estimate_messages_tokens(body.get("messages", []))
-        message_tokens = estimate
-        if body.get("tools"):
-            estimate += estimate_text_tokens(
-                json.dumps(body["tools"], ensure_ascii=False)
+        tools = (
+            estimate_text_tokens(json.dumps(body["tools"], ensure_ascii=False))
+            if body.get("tools")
+            else 0
+        )
+        trace = None
+        if self.main_active():
+            with self.lock:
+                self.check()
+                room = (
+                    min(
+                        self.prompt_limit,
+                        self.options.tokens - self.cost - self.reserved,
+                    )
+                    - tools
+                )
+            # Do not hold the shared reservation lock while projecting large inputs.
+            messages = body.get("messages", [])
+            fitted, breakdown = self.context.fit(messages, room)
+            messages[:] = fitted
+            body = kwargs["payload"] = {**body, "messages": fitted}
+            trace = dict(
+                limit=self.prompt_limit,
+                definitions=tools,
+                messages=breakdown,
+                status="blocked",
+                reason=None,
             )
+        message_tokens = estimate_messages_tokens(body.get("messages", []))
+        estimate = message_tokens + tools
         with self.lock:
             self.check()
-            detail = (f"（消息 {message_tokens}，工具 {estimate-message_tokens}，已用 {self.cost}，"
-                      f"并发预留 {self.reserved}，总预算 {self.options.tokens}）")
-            if role.get() == "strategy" and self.prompt_limit is not None and estimate > self.prompt_limit:
-                self.stop = f"主模型单次请求超过目标上下文预算 {self.prompt_limit}，未发送请求" + detail
-                raise BudgetExceeded(self.stop)
+            detail = (
+                f"（消息 {message_tokens}，工具 {tools}，已用 {self.cost}，"
+                f"并发预留 {self.reserved}，总预算 {self.options.tokens}）"
+            )
+            if trace is not None:
+                trace.update(
+                    input=estimate,
+                    used=self.cost,
+                    reserved=self.reserved,
+                    remaining=self.options.tokens - self.cost - self.reserved,
+                )
+                self.context.rounds.append(trace)
+                if estimate > self.prompt_limit:
+                    self.stop = (
+                        f"主模型单次请求超过目标上下文预算 {self.prompt_limit}，未发送请求"
+                        + detail
+                    )
+                    trace["reason"] = "context"
+                    raise ContextBudgetExceeded(self.stop)
             if self.cost + self.reserved + estimate > self.options.tokens:
                 self.stop = "剩余 Token 预算不足以发送下一次请求" + detail
-                raise BudgetExceeded(self.stop)
+                if trace is not None:
+                    trace["reason"] = "total"
+                raise ContextBudgetExceeded(self.stop)
+            if trace is not None:
+                trace["status"] = "sent"
             self.reserved += estimate
             actor = role.get()
             self.active[actor] = self.active.get(actor, 0) + 1
@@ -175,15 +258,32 @@ class Budget:
         try:
             response = send(**kwargs)
             return response
+        except Exception as exc:
+            if trace is not None:
+                with self.lock:
+                    trace["reason"] = (
+                        "provider_context"
+                        if getattr(exc, "error_code", None) == "context_overflow"
+                        else "upstream"
+                    )
+            raise
         finally:
             usage = (response or {}).get("usage") or {}
-            try:
-                used = int(usage.get("total_tokens") or 0) or sum(
-                    int(usage.get(k) or 0)
-                    for k in ("prompt_tokens", "completion_tokens")
-                )
-            except (TypeError, ValueError, AttributeError):
-                used = 0
+
+            def read(*names):
+                for name in names:
+                    try:
+                        if usage.get(name) is not None:
+                            return max(0, int(usage[name]))
+                    except (ValueError, TypeError, AttributeError, OverflowError):
+                        pass
+                return None
+
+            inp = read("prompt_tokens", "input_tokens")
+            out = read("completion_tokens", "output_tokens")
+            used = read("total_tokens") or (
+                (inp or 0) + (out or 0) if inp is not None and out is not None else 0
+            )
             value = (
                 used
                 if used > 0
@@ -216,13 +316,26 @@ class Budget:
                         efforts=[],
                     ),
                 )
+                if trace is not None:
+                    trace.update(
+                        status="failed" if response is None else "done",
+                        tokens=value,
+                        estimated=used <= 0,
+                    )
+                for key, part in (("input_tokens", inp), ("output_tokens", out)):
+                    if part is None or metric.get(key, 0) is None:
+                        metric[key] = None
+                    else:
+                        metric[key] = metric.get(key, 0) + part
                 metric["requests"] += 1
                 metric["ms"] += round((monotonic() - start) * 1000)
                 metric["tokens"] += value
                 metric["estimated"] |= used <= 0
                 metric["failures"] += int(response is None)
                 metric["failed_tokens"] += value if response is None else 0
-                metric["max_input_estimate"] = max(metric["max_input_estimate"], estimate)
+                metric["max_input_estimate"] = max(
+                    metric["max_input_estimate"], estimate
+                )
                 effort = body.get("reasoning_effort") or "default"
                 if effort not in metric["efforts"]:
                     metric["efforts"].append(effort)
@@ -244,6 +357,7 @@ class Budget:
                 tool_counts=dict(self.tools_by_role),
                 events=list(self.events),
                 stop=self.stop,
+                context_rounds=deepcopy(self.context.rounds),
             )
 
 

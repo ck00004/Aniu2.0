@@ -14,7 +14,7 @@ import httpx
 from app.core.prompt_templates import resolve_prompt_template
 from app.services.context_compaction import compact_messages_for_overflow
 from app.services.mx_service import MXClient
-from app.services.research.budget import scope, transport
+from app.services.research.budget import ContextBudgetExceeded, scope, transport
 from app.services.skill_stack_service import skill_stack_service
 from app.skills import skill_registry
 
@@ -902,7 +902,9 @@ class LLMService:
             prompt_templates=getattr(app_settings, "prompt_templates", None),
         )
         payload_messages: list[dict[str, Any]] = []
-        if system_prompt:
+        # A correction reuses the previous trace, which already has the system rule.
+        if system_prompt and not (messages and messages[0].get("role") == "system"
+                                  and messages[0].get("content") == system_prompt):
             payload_messages.append({"role": "system", "content": system_prompt})
         payload_messages.extend(dict(message) for message in messages)
         return _apply_reasoning_options(
@@ -1092,6 +1094,14 @@ class LLMService:
                     cancel_event=cancel_event,
                 )
             except LLMUpstreamError as exc:
+                budget=scope.get()
+                if exc.error_code == LLMErrorCode.CONTEXT_OVERFLOW and budget and budget.main_active():
+                    if budget.recover_context(iteration_payload):
+                        messages = iteration_payload["messages"]
+                        _emit("stage", stage="llm", message="上游上下文超限，仅缩减历史或查询摘录后复核一次")
+                        continue
+                    budget.stop="上游上下文超限，无法安全缩减，停止自动重试"
+                    raise ContextBudgetExceeded(budget.stop) from exc
                 if (
                     exc.error_code == LLMErrorCode.CONTEXT_OVERFLOW
                     and not context_overflow_recovered
@@ -1247,6 +1257,11 @@ class LLMService:
                 # 简单参数名判断又无法处理 **kwargs / keyword-only 签名。
                 if (budget := scope.get()) is not None:
                     budget.tool(tool_name, arguments)
+                    if budget.main_active() and tool_name not in {
+                        "mx_search_news","mx_screen_stocks","mx_query_market","memory_read",
+                        "mx_get_positions","mx_get_balance","mx_get_orders","mx_get_self_selects",
+                    }:
+                        budget.context.write_started=True
                 tool_result = _invoke_tool_executor(
                     tool_executor,
                     tool_name,
@@ -1271,11 +1286,14 @@ class LLMService:
                         "result": tool_result,
                     }
                 )
+                tool_text = _safe_json_dumps(_slim_tool_result(tool_result))
+                if budget and budget.main_active():
+                    tool_text=budget.context.register(tool_history[-1],tool_text)
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tool_call.get("id"),
-                        "content": _safe_json_dumps(_slim_tool_result(tool_result)),
+                        "content": tool_text,
                     }
                 )
 
@@ -1328,6 +1346,8 @@ class LLMService:
                         cancel_event=cancel_event,
                     )
                 except LLMUpstreamError as exc:
+                    if exc.error_code == LLMErrorCode.CONTEXT_OVERFLOW:
+                        raise
                     last_error = exc
                     if include_usage and exc.status_code == 400:
                         continue
@@ -1373,7 +1393,7 @@ class LLMService:
                     "LLM stream request rejected with 400, falling back to non-stream request: %s",
                     last_error,
                 )
-                fallback_payload = transport(self._call_llm,
+                fallback_payload = self._call_llm(
                     base_url=base_url,
                     api_key=api_key,
                     payload=dict(payload),
@@ -1651,14 +1671,18 @@ class LLMService:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
+        def post_once(*, payload, timeout_seconds):
+            with self._create_http_client(timeout_seconds) as http_client:
+                response = http_client.post(url, headers=headers, json=payload)
+                if response.is_error:
+                    _raise_upstream_http_error(response, response.content)
+                return response.json()
+
         last_error: LLMUpstreamError | None = None
         for attempt in range(_LLM_UPSTREAM_MAX_RETRIES):
             try:
-                with self._create_http_client(timeout_seconds) as http_client:
-                    response = http_client.post(url, headers=headers, json=payload)
-                    if response.is_error:
-                        _raise_upstream_http_error(response, response.content)
-                    return response.json()
+                # Non-stream retries are separate provider requests, too.
+                return transport(post_once, payload=payload, timeout_seconds=timeout_seconds)
             except LLMUpstreamError as exc:
                 last_error = exc
                 if (
