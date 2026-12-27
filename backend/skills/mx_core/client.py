@@ -100,6 +100,9 @@ class MXClient:
         # 会被 success 日志误导（2026-10 外部审计发现的日志缺陷）。
         from app.services.tool_invocation_log_service import instrument_invocation
 
+        from app.services.mx_usage import before_read
+
+        before_read(endpoint)
         with instrument_invocation(endpoint, payload) as invocation:
             # The logging context can itself block. Check again at the HTTP boundary.
             options = {}

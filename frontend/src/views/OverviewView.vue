@@ -67,6 +67,7 @@
       <RuntimeStats :runtime="runtimeOverview" />
     </div>
     <PortfolioTable :account="account" :loading="loading" />
+    <MxUsage />
     <LastRun :run="runtimeOverview.last_run" />
   </div>
 </template>
@@ -79,6 +80,7 @@ import { useAppStore } from '@/stores/legacy'
 import { getBeijingDateKey } from '@/utils/formatters'
 import RuntimeStats from '@/components/overview/RuntimeStats.vue'
 import PortfolioTable from '@/components/overview/PortfolioTable.vue'
+import MxUsage from '@/components/overview/MxUsage.vue'
 import LastRun from '@/components/overview/LastRun.vue'
 import { allocationRatio, money, percent, tone } from '@/components/overview/portfolio'
 

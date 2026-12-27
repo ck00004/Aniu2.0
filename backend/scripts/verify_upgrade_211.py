@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make a consistent private snapshot and prove 2.1.1 migration on a disposable copy.
+"""Make a consistent private snapshot and prove migration on a disposable copy.
 
 Run only after old services stop. Never launches the application or touches a
 broker/model. The original database is opened read-only; backup remains yours.
@@ -26,7 +26,7 @@ def check(path: Path):
         return db.execute("PRAGMA user_version").fetchone()[0]
 
 
-def verify(source: Path, backup: Path, *, verbose=True):
+def verify(source: Path, backup: Path, *, verbose=True, validate=None):
     source=source.resolve(strict=True); backup=backup.resolve()
     if not source.is_file() or source.stat().st_size == 0 or backup == source or backup.exists():
         raise ValueError("请指定现有的非空数据库及不存在的独立备份文件")
@@ -50,9 +50,12 @@ def verify(source: Path, backup: Path, *, verbose=True):
                  ANIU_MX_BREADTH="false",JIN10_API_BASE_URL="",CLS_API_BASE_URL="",PYTHONUNBUFFERED="1")
         subprocess.run([sys.executable,"-c", "from pathlib import Path; import os; from app.core.config import get_settings; from app.db.database import init_db; assert get_settings().sqlite_db_path.resolve()==Path(os.environ['SQLITE_DB_PATH']).resolve(); init_db()"],
                        env=env,cwd=root,check=True)
-        if check(candidate)!=20101:
-            raise RuntimeError("验证副本未升级到 2.1.1")
-    print(f"备份已核对：{backup}\n原结构 {original_version}，复制数据库迁移验证 20101 通过。")
+        from app.db.migrations import NUMBER
+        if check(candidate)!=NUMBER:
+            raise RuntimeError("验证副本未升级到当前结构")
+        if validate is not None:
+            validate(candidate)
+    print(f"备份已核对：{backup}\n原结构 {original_version}，复制数据库迁移验证 {NUMBER} 通过。")
     if verbose:
         print("原数据库未迁移，未启动服务；实际升级须在确认所有旧实例停止后另行执行。")
     return backup

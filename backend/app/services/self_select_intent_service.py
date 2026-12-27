@@ -24,6 +24,7 @@ from sqlalchemy import select
 
 from app.db.database import session_scope
 from app.db.models import SelfSelectIntent
+from app.services.self_select_review import automatic_at
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +111,7 @@ class SelfSelectIntentService:
                 raise RuntimeError(f"自选股意图不存在：{intent_id}")
             intent.status = "submitted"
             intent.updated_at = _now_utc()
+            intent.next_check_at = automatic_at(intent, intent.updated_at)
             db.add(intent)
 
     def mark_verified(self, intent_id: int, note: str | None = None) -> None:
@@ -118,6 +120,7 @@ class SelfSelectIntentService:
             if intent is None:
                 raise RuntimeError(f"自选股意图不存在：{intent_id}")
             intent.status = "verified"
+            intent.next_check_at = None
             intent.verified_at = _now_utc()
             intent.note = note
             intent.updated_at = _now_utc()
@@ -143,6 +146,7 @@ class SelfSelectIntentService:
             intent.status = "unknown"
             intent.note = str(note or "")[:500] or None
             intent.updated_at = _now_utc()
+            intent.next_check_at = automatic_at(intent, intent.updated_at)
             db.add(intent)
 
     def mark_failed(self, intent_id: int, note: str) -> None:
@@ -208,6 +212,7 @@ class SelfSelectIntentService:
                 ) or (intent.operation == "REMOVE" and not in_list)
                 if achieved:
                     intent.status = "verified"
+                    intent.next_check_at = None
                     intent.verified_at = _now_utc()
                     intent.note = "经重新读取确认目标状态已达成"
                     intent.updated_at = _now_utc()
@@ -247,6 +252,7 @@ class SelfSelectIntentService:
                 intent.status = "unknown"
                 intent.note = "服务重启：写请求状态不明，已收敛为 unknown 等待核对"
                 intent.updated_at = _now_utc()
+                intent.next_check_at = automatic_at(intent, intent.updated_at)
                 db.add(intent)
             if stale:
                 logger.warning(

@@ -385,6 +385,10 @@ class ToolInvocationLog(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     provider: Mapped[str] = mapped_column(String(32), default="mx")
     operation: Mapped[str] = mapped_column(String(128))
+    # Historical logs have no attributable source. Keep IDs if a run is deleted.
+    source: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    run_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    schedule_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     request_summary: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="success")
     status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -550,6 +554,10 @@ class SelfSelectIntent(Base):
     request_time: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now()
     )
+    auto_checks: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_check_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    next_check_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    review: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     verified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()

@@ -19,6 +19,7 @@ from app.db.models import ResearchConfig, ResearchRecord
 from app.services.llm_service import LLMStreamCancelled, llm_service
 from app.services.memory_service import memory_service
 from app.services.mx_skill_service import mx_skill_service
+from app.services.mx_usage import calling
 from app.services.runs.actions import extract_planned_actions
 from app.services.service_values import SHANGHAI_TZ
 
@@ -464,18 +465,20 @@ class Team:
             raise ValueError("研究阶段只允许读取")
         with stage("collection"):
             self.budget.tool(name, args)
-        result = mx_skill_service.execute_tool(
-            client=client,
-            app_settings=self.settings,
-            tool_name=name,
-            arguments=args,
-            run_id=self.run_id,
-        )
+        with calling("research", run_id=self.run_id):
+            result = mx_skill_service.execute_tool(
+                client=client,
+                app_settings=self.settings,
+                tool_name=name,
+                arguments=args,
+                run_id=self.run_id,
+            )
         if result.get("ok") and isinstance(result.get("result"), dict):
             return result["result"]
         self.snapshot.setdefault("missing", []).append(name)
         return {}
 
+    @calling("research")
     def collect(self, client, sources):
         self.budget.check()
         self.snapshot["feeds"] = [
@@ -701,6 +704,7 @@ class Team:
             return False
         return market_expiry(report["as_of"], self.options.max_age) is not None
 
+    @calling("research")
     def refresh_before_decision(self, client, sources):
         """At most one fresh full evidence/role cycle, before the main model sees it."""
         if not self.stale_before_decision():
@@ -742,6 +746,7 @@ class Team:
                             )
             self.snapshot["prior"] = list(prior.values())
 
+    @calling("research")
     def recheck_watch(self, client, decision):
         """Refresh list identity once after review, before our own first change."""
         report = self.snapshot.get("overview")

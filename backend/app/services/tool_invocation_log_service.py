@@ -14,6 +14,7 @@ from sqlalchemy import func as sa_func, select
 
 from app.db.database import session_scope
 from app.db.models import ToolInvocationLog
+from app.services.mx_usage import origin
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,7 @@ def record_invocation(
             db.add(
                 ToolInvocationLog(
                     provider=provider,
+                    **origin.get()._asdict(),
                     operation=str(operation or "unknown")[:128],
                     request_summary=_trim(request_payload, _MAX_REQUEST_SUMMARY_CHARS)
                     if isinstance(request_payload, dict)
@@ -95,6 +97,9 @@ class ToolInvocationLogService:
                 {
                     "id": row.id,
                     "provider": row.provider,
+                    "source": row.source or "unknown",
+                    "run_id": row.run_id,
+                    "schedule_id": row.schedule_id,
                     "operation": row.operation,
                     "request_summary": row.request_summary,
                     "status": row.status,

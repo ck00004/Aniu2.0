@@ -1,3 +1,4 @@
+import type { Usage as MxUsage, Revision, Disposition, WatchRow } from '../components/overview/mxUsage.ts'
 import type { AccountOverview, AppSettings, ChatAttachment, ChatRequest, ChatResponse, ChatSession, ChatSessionMessagesPayload, LoginRequest, LoginResponse, MemoryActivityListPayload, MemoryDream, MemoryDreamListPayload, MemoryDreamRunPayload, MemoryItem, MemoryListPayload, PersistentSession, PersistentSessionMessagesPayload, RawToolPreviewDetail, RunDetail, RunSummary, RunSummaryPage, RuntimeOverview, ScheduleConfig, SkillInfo, SkillListItem } from '../types.ts'
 import {
   LOGIN_NOTICE_STORAGE_KEY,
@@ -211,6 +212,19 @@ async function buildErrorMessage(response: Response): Promise<string> {
 }
 
 export const api = {
+  mxUsage() {
+    return request<MxUsage>(API_PREFIX + '/mx/usage')
+  },
+  checkWatch(id: number, payload: Revision) {
+    return request<{verified: boolean}>(API_PREFIX + '/mx/watch/' + id + '/check', {
+      method: 'POST', body: JSON.stringify(payload), timeoutMs: 45000,
+    })
+  },
+  resolveWatch(id: number, payload: Disposition) {
+    return request<WatchRow>(API_PREFIX + '/mx/watch/' + id + '/resolve', {
+      method: 'POST', body: JSON.stringify(payload),
+    })
+  },
   databaseHistory() {
     return request<import('../features/database/status.ts').History>(API_PREFIX + '/database/history')
   },

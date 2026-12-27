@@ -855,8 +855,9 @@ class MXExecutionService:
         确保模型和写操作预检使用同一份清单。
         """
         del app_settings, arguments
-        result = client.get_self_selects()
-        state = self._parse_state(result, strict_total=True)
+        from app.services.self_select_review import ordinary_read
+
+        result, state = ordinary_read(client, self._parse_state)
         if state is None:
             # 结构不可识别：保持原样返回，让模型/人工自行核对
             return {

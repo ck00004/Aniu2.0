@@ -44,6 +44,9 @@ def main():
         help="先备份和验证，再初始化指定库。需先停止所有实例",
     )
     args = parser.parse_args()
+    from app.db.migrations import NUMBER
+    if args.apply and NUMBER != 20101:
+        raise RuntimeError("请改用与当前代码版本相符的升级脚本。")
     source = args.db.expanduser().resolve(strict=True)
     if check(source) not in (20100, 20101):
         raise RuntimeError("此工具仅用于已有的 Aniu 2.1.0 或 2.1.1 结构")

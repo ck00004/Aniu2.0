@@ -44,7 +44,7 @@ from app.schemas.aniu import (
     PersistentSessionRead,
     ScheduleUpdate,
 )
-from app.services import account_projection
+from app.services import account_projection, mx_usage
 from app.services.account_projection import _order_status_text as _order_status_text
 from app.services.event_bus import make_emitter
 from app.services.execution_plan_service import execution_plan_service
@@ -1206,7 +1206,8 @@ class AniuService:
 
         try:
             if client is not None:
-                live_payloads = self._fetch_live_account_payloads(client)
+                with mx_usage.calling("manual" if force_refresh else "account"):
+                    live_payloads = self._fetch_live_account_payloads(client)
 
                 balance_payload = live_payloads["balance"]
                 if not balance_payload.get("ok"):
@@ -1628,6 +1629,7 @@ class AniuService:
 
         return _planning_tool_executor
 
+    @mx_usage.track_run
     def _run_body(
         self,
         *,
@@ -1703,7 +1705,8 @@ class AniuService:
                         trade_intent_service,
                     )
 
-                    trade_intent_service.reconcile_all_open_intents(client)
+                    with mx_usage.calling("pre_trade"):
+                        trade_intent_service.reconcile_all_open_intents(client)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "pre-run trade intent reconcile failed: %s", exc
@@ -2396,10 +2399,9 @@ class AniuService:
             return {}
         client = None
         try:
-            from app.db.models import SelfSelectIntent
+            from app.services import self_select_review
             from app.services.trade_intent_service import trade_intent_service
-            from app.services.self_select_intent_service import self_select_intent_service
-            from skills.mx_core.execution import mx_execution_service
+
             with session_scope() as db:
                 schedules = list(db.scalars(select(StrategySchedule).where(StrategySchedule.enabled.is_(True))).all())
                 now = now_utc()
@@ -2410,8 +2412,8 @@ class AniuService:
                     return {}
                 trade_open = db.scalar(select(TradeIntent.id).where(TradeIntent.status.in_(
                     ("submitted","submitted_untracked","partially_filled","unknown"))).limit(1)) is not None
-                watch_open = list(db.scalars(select(SelfSelectIntent.symbol).where(
-                    SelfSelectIntent.status.in_(("submitted","unknown"))).distinct()).all())
+                trade_open = trade_open and not mx_usage.paused(db, mx_usage.ORDERS, now)
+                watch_open = bool(self_select_review.due(db, now)) and not mx_usage.paused(db, mx_usage.WATCH, now)
                 if not trade_open and not watch_open:
                     return {}
                 saved = db.scalar(select(AppSettings).limit(1))
@@ -2419,18 +2421,19 @@ class AniuService:
                 if not key:
                     return {}
             client = MXClient(api_key=key)
-            result = trade_intent_service.reconcile_all_open_intents(client) if trade_open else {}
+            with mx_usage.calling("idle_trade"):
+                result = trade_intent_service.reconcile_all_open_intents(client) if trade_open else {}
             if watch_open:
-                snapshot = mx_execution_service._read_self_select_state(client)
-                if snapshot is not None:
-                    for code in watch_open:
-                        ok, _ = self_select_intent_service.reconcile_open_intents(symbol=code,read_state=lambda:snapshot)
-                        result["self_select_confirmed"] = result.get("self_select_confirmed",0)+int(ok)
+                confirmed = self_select_review.idle_check(client, now_utc())
+                if confirmed is not None:
+                    result["self_select_confirmed"] = confirmed
             return result
         finally:
-            if client is not None:
-                client.close()
-            self._run_lock.release()
+            try:
+                if client is not None:
+                    client.close()
+            finally:
+                self._run_lock.release()
 
     def _schedule_slot_deadline(self, db, schedule, due):
         deadline = due + timedelta(seconds=max(1, schedule.timeout_seconds or 1800))

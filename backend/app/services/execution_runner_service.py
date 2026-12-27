@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import select, update
 
+from app.services.mx_usage import calling
 from app.db.database import session_scope
 from app.db.models import (
     ResearchRecord,
@@ -150,13 +151,14 @@ class ExecutionRunnerService:
                 )
                 cancel_token = dispatch_cancel.set(cancel_event)
                 try:
-                    result = mx_skill_service.execute_tool(
-                        client=client,
-                        app_settings=app_settings,
-                        tool_name=action.tool_name,
-                        arguments=arguments,
-                        run_id=run_id,
-                    )
+                    with calling("execution", run_id=run_id):
+                        result = mx_skill_service.execute_tool(
+                            client=client,
+                            app_settings=app_settings,
+                            tool_name=action.tool_name,
+                            arguments=arguments,
+                            run_id=run_id,
+                        )
                 finally:
                     dispatch_cancel.reset(cancel_token)
                 _emit(
@@ -383,13 +385,14 @@ class ExecutionRunnerService:
         client = MXClient(api_key=mx_api_key)
         try:
             # ---- 3. 执行（走全部挡板） ----
-            result = mx_skill_service.execute_tool(
-                client=client,
-                app_settings=app_settings,
-                tool_name=tool_name,
-                arguments=arguments,
-                run_id=run_id,
-            )
+            with calling("manual_retry", run_id=run_id):
+                result = mx_skill_service.execute_tool(
+                    client=client,
+                    app_settings=app_settings,
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    run_id=run_id,
+                )
             attempt_no = existing_attempts + 1
             success, normalized_action = self._record_attempt(
                 action_id=action_id,

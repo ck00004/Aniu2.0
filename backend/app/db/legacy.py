@@ -16,6 +16,7 @@ BATCH_SIZE = 250
 
 # Do not infer a successful write, an order identity, or an intent state from a missing column.
 _DEFAULTS = {
+    "self_select_intents": {"auto_checks": 0},
     "trade_intents": {"unknown_checks": 0, "tranche_id": 1},
     "memory_items": {"version": 1, "trust_level": "L3"},
     "chat_sessions": {"kind": "user", "summary_revision": 0},

@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.api.mx_review import router as mx_review_router
 from app.api.research import router as research_router
 from app.core.auth import get_current_user
 from app.db.database import get_db, session_scope
@@ -79,6 +80,7 @@ from app.services.tool_invocation_log_service import tool_invocation_log_service
 
 router = APIRouter(prefix="/api/aniu", tags=["aniu"])
 router.include_router(research_router)
+router.include_router(mx_review_router)
 
 
 @router.get("/database/history", dependencies=[Depends(get_current_user)])
