@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -88,12 +89,30 @@ class ExecutionPlanService:
             "action": "MANAGE_SELF_SELECT",
             "query": query,
         }
+        codes = set(re.findall(r"(?<!\d)[0-9]{6}(?!\d)", query))
+        if len(codes) > 1 or ("symbol" in arguments and codes != {arguments["symbol"]}):
+            raise ValueError("自选目标和指令代码不一致")
+        if codes:
+            planned_action["target_symbol"] = next(iter(codes))
+        for field in ("reason", "purpose", "trigger", "invalidate"):
+            if field in arguments:
+                value = arguments[field]
+                if not isinstance(value, str) or len(value) > 400:
+                    raise ValueError("自选依据格式错误")
+                planned_action[field] = value.strip()
+        if "evidence" in arguments:
+            refs = arguments["evidence"]
+            if not isinstance(refs, list) or len(refs) > 12 or any(
+                not isinstance(r, str) or not 0 < len(r.strip()) <= 64 for r in refs
+            ):
+                raise ValueError("自选证据引用格式错误")
+            planned_action["evidence"] = list(dict.fromkeys(r.strip() for r in refs))
         summary = f"已生成自选股执行计划：{query}"
         draft = PlannedActionDraft(
             sequence_no=sequence_no,
             tool_name="mx_manage_self_select",
             tool_call_id=tool_call_id,
-            arguments=dict(arguments),
+            arguments={"query": query},
             action_type="MANAGE_SELF_SELECT",
             planned_action=planned_action,
             result_summary=summary,

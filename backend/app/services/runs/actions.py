@@ -61,6 +61,9 @@ def extract_action_records(
                 "cancel_requested" if payload_key == "executed_action" else "planned"
             )
         if action_name == "MANAGE_SELF_SELECT":
+            for key in ("target_symbol", "purpose", "trigger", "invalidate", "evidence"):
+                if key in action_payload:
+                    entry[key] = action_payload[key]
             entry["price_type"] = "SELF_SELECT"
             entry["status"] = (
                 "completed" if payload_key == "executed_action" else "planned"
@@ -163,9 +166,9 @@ def extract_planned_action_drafts(tool_calls: Any) -> list[dict[str, Any]]:
                 "tool_name": str(item.get("name") or ""),
                 "tool_call_id": str(item.get("id") or item.get("tool_call_id") or "")
                 or None,
-                "arguments": item.get("arguments")
-                if isinstance(item.get("arguments"), dict)
-                else {},
+                "arguments": {"query": planned_action["query"]}
+                if action_type == "MANAGE_SELF_SELECT" and planned_action.get("query")
+                else (item.get("arguments") if isinstance(item.get("arguments"), dict) else {}),
                 "action_type": action_type,
                 "planned_action": planned_action,
                 "result_summary": str(result.get("summary") or "").strip() or None,

@@ -305,6 +305,9 @@ export function getBackendExecutionReport(detail: RunDetail): BackendExecutionRe
     unresolvedActions,
     unresolvedCount: Number(payload.unresolved_count ?? 0),
     missingRequiredTools,
+    ...(Array.isArray(payload.block_reasons) ? {
+      blockReasons: [...new Set(payload.block_reasons.filter((s): s is string => typeof s === 'string' && !!s.trim()))],
+    } : {}),
     ...(payload.market_reason ? { marketReason: getStringValue(payload.market_reason) } : {}),
     dataValidationPassed: payload.data_validation_passed !== false,
   }

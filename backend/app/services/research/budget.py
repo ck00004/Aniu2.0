@@ -85,12 +85,17 @@ class Budget:
         self.repetitions = {}
         self.metrics = {}
         self.news = NewsContext()
+        self.news_steps = []
+        self.publish_news = None
+        self.yield_warm = None
         self.stop = None
         self.events = []
         self.active = {}
         self.tools_by_role = {}
 
     def check(self):
+        if self.yield_warm is not None and self.yield_warm.is_set():
+            raise BudgetExceeded("预热已让位给正式资讯批次")
         if self.cancel is not None and self.cancel.is_set():
             from app.services.llm_service import LLMStreamCancelled
 
@@ -360,6 +365,7 @@ class Budget:
                 seconds=round(monotonic() - self.start, 2),
                 tokens=self.cost,
                 news=self.news.report(),
+                news_steps=deepcopy(self.news_steps),
                 tools=self.calls,
                 stages={
                     k: {**v, "efforts": list(v["efforts"])}

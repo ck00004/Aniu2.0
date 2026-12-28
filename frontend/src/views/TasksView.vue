@@ -413,6 +413,10 @@
             <div v-else-if="displayBackendExecutionReport.unresolvedCount > 0" class="execution-report-note tone-warning">
               未落地计划动作 {{ displayBackendExecutionReport.unresolvedCount }} 条，相关操作不得表述为已执行。
             </div>
+            <div v-if="displayBackendExecutionReport.blockReasons?.length" class="execution-report-note tone-error">
+              <strong>阻断原因</strong>
+              <ul><li v-for="issue in displayBackendExecutionReport.blockReasons" :key="issue">{{ issue }}</li></ul>
+            </div>
             <div v-if="!displayBackendExecutionReport.dataValidationPassed" class="execution-report-note tone-error">
               {{ validationMessage(displayBackendExecutionReport.missingRequiredTools, displayBackendExecutionReport.marketReason) }}
             </div>

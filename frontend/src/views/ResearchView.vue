@@ -43,7 +43,11 @@
       <table><thead><tr><th>批次</th><th>开始</th><th>阶段</th><th>耗时</th><th>状态</th><th>Jin10</th><th>CLS</th><th>Token（缺回执为估算）</th></tr></thead>
       <tbody><tr v-for="batch in desk.news_preparations" :key="batch.id"><td>#{{batch.id}}</td><td>{{formatTime(batch.started_at)}}</td>
         <td>{{batch.usage.preparation_stage === 'warm' ? '预热' : batch.usage.preparation_stage === 'slot' ? '临近任务' : '—'}}</td>
-        <td>{{batch.usage.preparation_seconds == null ? '—' : batch.usage.preparation_seconds + ' 秒'}}</td>
+        <td>{{batch.usage.preparation_seconds == null ? '—' : batch.usage.preparation_seconds + ' 秒'}}
+          <details v-if="batch.usage.news_steps?.length"><summary>分块耗时</summary>
+            <div v-for="(step,i) in batch.usage.news_steps" :key="i">{{newsStep(step)}}</div>
+          </details>
+        </td>
         <td>{{label(batch.status)}}</td><td>{{label(batch.source_status.jin10)}}</td><td>{{label(batch.source_status.cls)}}</td>
         <td>{{batch.usage.tokens == null ? '未确认' : batch.usage.tokens.toLocaleString()}}</td></tr></tbody></table>
     </details>
@@ -113,7 +117,19 @@
           <span v-if="d.slot.prior_run"> · 上次运行 #{{d.slot.prior_run}}</span> · 截止 {{formatTime(d.slot.deadline)}}</small>
         <section v-if="d.freshness" class="rd-surface">
           <h3>决策证据时效</h3>
-          <p v-if="d.freshness.eligible!=null">决策时证据核验 · {{d.freshness.eligible ? "通过，发送前仍需复核" : "未通过，本轮只读"}} {{d.freshness.reason}}</p>
+          <p v-if="d.freshness.eligible!=null">决策时证据核验 · {{d.freshness.eligible ? "通过，发送前仍需复核" : "未通过，本轮只读"}} {{d.freshness.block_reasons?.length?'':d.freshness.reason}}</p>
+          <ul v-if="d.freshness.block_reasons?.length"><li v-for="issue in d.freshness.block_reasons" :key="issue">{{issue}}</li></ul>
+          <p v-if="d.freshness.review_reserve_s!=null">复核预留 {{d.freshness.review_reserve_s}} 秒 · 近期样本 {{d.freshness.review_samples ?? 0}} 次
+            <span v-if="d.freshness.review_left_s!=null"> · 复核前最短余量 {{d.freshness.review_left_s}} 秒 · 行情余量 {{d.freshness.review_market_s}} 秒</span>
+            <span v-if="d.freshness.review_end_s!=null"> · 复核结束余量 {{d.freshness.review_end_s}} 秒</span>
+          </p>
+          <div v-for="(w,i) in d.freshness.waits" :key="i">
+            {{w.kind==='slot'?'等待正式批次':'补采'}} {{w.ms}} 毫秒 · {{w.producer?'本批采集中':'未发现本批采集'}} · {{w.warm_active?'预热运行中':'预热空闲'}} · 采集锁{{w.lock_busy?'已占用':'空闲'}}
+            <span v-if="w.lock_wait_ms!=null"> · 锁等待 {{w.lock_wait_ms}} 毫秒</span>
+          </div>
+          <details v-if="d.usage.news_steps?.length"><summary>本轮资讯分块耗时</summary>
+            <div v-for="(step,i) in d.usage.news_steps" :key="i">{{newsStep(step)}}</div>
+          </details>
           <p>有效期 {{d.freshness.max_age}} 秒 · 重新决策 {{d.freshness.renewals}} 次
             <span v-if="d.freshness.remaining!=null"> · 最终可用时间 {{d.freshness.remaining}} 秒</span>
           </p>
@@ -179,7 +195,7 @@ import type { Desk, RecordDetail } from '@/features/research/types'
 import EventFeed from '@/features/research/EventFeed.vue'
 import Settings from '@/features/research/Settings.vue'
 import Strategy from '@/features/research/Strategy.vue'
-import {evidenceLabel,remaining} from '@/features/research/freshness'
+import {evidenceLabel,remaining,newsStep} from '@/features/research/freshness'
 import Metrics from '@/features/research/Metrics.vue'
 import ReplayLab from '@/features/research/ReplayLab.vue'
 import MarketBoard from '@/features/research/MarketBoard.vue'

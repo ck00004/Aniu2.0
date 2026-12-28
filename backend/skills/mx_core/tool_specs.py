@@ -71,6 +71,22 @@ def query_parameters(description: str) -> dict[str, Any]:
     }
 
 
+def watch_parameters(description: str) -> dict[str, Any]:
+    schema = query_parameters(description + " 协作规划须在指令中包含六位代码，并填写全部依据字段。")
+    for name, label in {
+        "reason": "调整理由及同组差异",
+        "purpose": "观察目的",
+        "trigger": "观察触发条件",
+        "invalidate": "失效条件",
+    }.items():
+        schema["properties"][name] = {"type": "string", "description": label, "maxLength": 400}
+    schema["properties"]["evidence"] = {
+        "type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 12,
+        "description": "本轮真实证据编号，如 watch_targets（目标行情）、overview、T序号或成功读取的工具名",
+    }
+    return schema
+
+
 @dataclass(frozen=True)
 class MXToolSpec:
     name: str
@@ -179,7 +195,7 @@ TOOL_SPECS: list[MXToolSpec] = [
             "单次调用只能处理一只股票；如果需要增删多只股票，必须分多次调用。"
             "query 示例：'把贵州茅台加入自选股'、'把东方财富从自选中删除'。"
         ),
-        parameters=query_parameters(
+        parameters=watch_parameters(
             "自然语言管理指令。单次只能写一只股票，例如把贵州茅台添加到我的自选股列表。"
         ),
         category="zixuan",

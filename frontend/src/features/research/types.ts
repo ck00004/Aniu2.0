@@ -52,6 +52,7 @@ export interface Usage {
   mx_news?: MxNewsCall[] | null
   mx_news_verified?: boolean | null
   context_rounds?: ContextRound[]
+  news_steps?: {source:string,kind:string,index:number,chunks:number,ms:number,status:string}[]
   preparation_seconds?: number
   preparation_stage?: 'warm' | 'slot'
   news?: { requests: number, sources: Partial<Record<'jin10' | 'cls', NewsInput>> }
@@ -106,6 +107,9 @@ export interface Regime {
 export interface RegimeHistory {rows:Regime[],validation:{phase:string,count:number,mean:number,positive:number}[]}
 export interface RecordDetail {
   freshness?:{ max_age:number, eligible?:boolean, reason?:string, remaining?:number, renewals:number, slot?:string|null,
+    review_reserve_s?:number, review_left_s?:number, review_market_s?:number, review_end_s?:number, review_samples?:number,
+    background_candidates?:number, block_reasons?:string[],
+    waits?:{kind:string,ms:number,lock_busy:boolean,warm_active:boolean,producer:boolean,lock_wait_ms?:number}[],
     events:{stage:string, reason?:string|null, at:string, preparation_id?:number|null,
       state?:string|null, market_at?:string|null, seconds:Record<string,number>}[] }
   slot?:{schedule_id:number,original_due?:string|null,retry:number,prior_run?:number,deadline:string}

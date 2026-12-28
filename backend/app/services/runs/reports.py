@@ -181,6 +181,7 @@ def build_execution_report_payload(
         "unresolved_actions": unresolved_actions,
         "missing_required_tools": missing_tools,
         "market_reason": decision.get("market_reason"),
+        "block_reasons": decision.get("block_reasons") or [],
         "data_validation_passed": data_validation_passed,
     }
 
@@ -284,6 +285,9 @@ def build_backend_execution_report(
 
     if blocked_write_drafts and decision.get("review_block"):
         lines.append("- 计划已拦截，未发送写请求。" + str(decision["review_block"]))
+        for issue in decision.get("block_reasons") or []:
+            if issue not in decision["review_block"]:
+                lines.append("- " + issue)
     elif any(d.get("phase") == "blocked_not_sent" for d in blocked_write_drafts):
         reasons = dict.fromkeys(str(d.get("reason") or "写入条件变化") for d in blocked_write_drafts)
         lines.append("- 以下动作发送前拦截。" + "。".join(reasons))

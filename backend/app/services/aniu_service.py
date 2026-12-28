@@ -1721,6 +1721,8 @@ class AniuService:
                     )
             try:
                 research_context = team.collect(client, prefetched_context_meta or {})
+                if team.options.collaborate and team.snapshot.get("overview"):
+                    cycle.load_review_times()
                 while True:
                     prefetched_context, prefetched_context_meta, research_context = cycle.handover(client, research_context)
                     primary_prefetched_context_meta = self._select_primary_prefetched_context_meta(prefetched_context_meta)

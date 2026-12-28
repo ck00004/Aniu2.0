@@ -78,6 +78,7 @@ def _refset(snapshot):
         and k
         in {
             "overview",
+            "watch_targets",
             "intraday_minutes",
             "historical_close",
             "plan_checks",
@@ -874,6 +875,11 @@ class Team:
             or not decision.get("data_validation_passed")
         ):
             return
+        from .watch_review import review_targets
+        cycle = self.budget.evidence_cycle
+        # The live planning stack owns the per-read timestamps. Historical
+        # revisions do not have them and never gain execution rights here.
+        checks = review_targets(self, decision, plans, _refset(self.snapshot)) if cycle else []
         reason = ""
         orders = [p for p in plans if p["action"] in ("BUY", "SELL", "CANCEL")]
         if len(orders) > self.options.max_orders:
@@ -884,6 +890,15 @@ class Team:
             p["action"] in ("BUY", "SELL") for p in orders
         ) and not self.snapshot.get("market"):
             reason = "市场快照不可用"
+        if reason:
+            checks.append(reason)
+        if cycle and not checks:
+            reason = cycle.before_review()
+            if reason:
+                checks.append(reason)
+        if checks:
+            self.data["validation_issues"] = checks
+            reason = "。".join(checks)
         else:
             self.emit("stage", stage="review", message="反方独立审查最终动作集合")
             frozen = dict(
@@ -908,6 +923,11 @@ class Team:
                 raise
             except Exception:
                 reason = "反方审查未返回可验证的对应版本，计划暂缓"
+            finally:
+                if cycle:
+                    cycle.after_review()
+        if reason and not checks and not self.data.get("review"):
+            self.data["validation_issues"] = [reason]
         self.budget.check()
         if monotonic() - self.collected_at >= self.options.max_age:
             reason = "研究快照超过有效期，需重新核验"

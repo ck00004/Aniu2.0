@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 from time import monotonic
 
+from ..runs import revisions
+from . import watch_review
 from .news_preparation import missing_meta
 from .team import _phase, market_reason
-from ..runs import revisions
 
 READS = frozenset(
     (
@@ -105,6 +107,78 @@ class EvidenceCycle:
             self.budget.retry_check = self.news_valid
             self.record_news()
         self.event("start")
+        self.background = []
+        self.review_times = []
+        self.audit["waits"] = []
+
+    def load_review_times(self):
+        if not self.options.collaborate or not getattr(
+            self.team.settings, "llm_model", None
+        ):
+            return
+        from sqlalchemy import func, select
+
+        from app.db.database import session_scope
+        from app.db.models import ResearchRecord
+
+        # Limit the scan before filtering by prompt/profile. Do not load full records.
+        recent = (
+            select(
+                ResearchRecord.profile,
+                ResearchRecord.model,
+                func.json_extract(
+                    ResearchRecord.payload, "$.usage.stages.review.ms"
+                ).label("ms"),
+            )
+            .order_by(ResearchRecord.run_id.desc())
+            .limit(20)
+            .subquery()
+        )
+        with session_scope() as db:
+            values = db.scalars(
+                select(recent.c.ms)
+                .where(
+                    recent.c.profile == self.team.profile,
+                    recent.c.model == self.team.settings.llm_model,
+                    recent.c.ms > 0,
+                )
+                .limit(5)
+            )
+            self.review_times = [
+                v / 1000 for v in values if isinstance(v, (int, float)) and v > 0
+            ]
+
+    def review_reserve(self):
+        if not self.options.collaborate or not self.team.snapshot.get("overview"):
+            return 0
+        seconds = max(self.review_times, default=self.ttl / 2)
+        # The forecast is advisory. One extreme outlier must not consume
+        # the entire next decision window. Actual expiry is never extended.
+        reserve = round(
+            min(self.ttl * 0.75, max(min(30, self.ttl / 3), seconds * 1.1 + 3)), 2
+        )
+        self.audit.update(
+            review_reserve_s=reserve, review_samples=len(self.review_times)
+        )
+        return reserve
+
+    def before_review(self):
+        reserve = self.review_reserve()
+        valid = self.news_valid()
+        left = self.window()
+        self.audit.update(
+            review_left_s=round(min(left.values()), 2),
+            review_market_s=round(left.get("market", 0), 2),
+        )
+        if reserve and (min(left.values()) <= reserve or not valid):
+            self.event("review_deferred", "review_short")
+            return "复核窗口不足或资讯未就绪，未启动反方复核"
+        self.event("review_start")
+        return ""
+
+    def after_review(self):
+        self.event("review_end")
+        self.audit["review_end_s"] = round(min(self.window().values()), 2)
 
     def reserve(self):
         measured = [
@@ -203,6 +277,17 @@ class EvidenceCycle:
         self.event("research_done" if not self.retired else "renewing")
         initial = self.meta
         if self.managed:
+            target = (
+                self.reserve() + self.review_reserve()
+                if self.retired
+                else self.reserve()
+            )
+            if (
+                self.retired
+                and self.inline
+                and (self.window()["news"] <= target or not self.news_valid())
+            ):
+                self.inline = False
             if self.key and not self.inline:
                 self.text, self.meta = self.pickup()
                 if self.meta["background_snapshot_state"] == "pending":
@@ -211,14 +296,23 @@ class EvidenceCycle:
                     )
                     if wait > 0:
                         self.event("waiting")
+                        start = monotonic()
+                        flags = self.worker.observation(self.key)
                         self.worker.wait_slot(self.key, wait, self.budget)
+                        self.audit["waits"].append(
+                            dict(
+                                kind="slot",
+                                ms=round((monotonic() - start) * 1000),
+                                **flags,
+                            )
+                        )
                         self.text, self.meta = self.pickup()
             state = self.meta["background_snapshot_state"]
             left = self.window()
             # One incremental repair, including a missed producer after a restart.
             # Never shift an existing cutoff or create a second task budget.
             renew = state != "pending" and (
-                left["news"] <= max(self.reserve(), min(90, self.ttl / 3))
+                left["news"] <= max(target, min(90, self.ttl / 3))
                 or not self.news_valid()
             )
             if (
@@ -232,6 +326,8 @@ class EvidenceCycle:
             ):
                 self.event("fetch", state)
                 old = self.meta
+                flags = self.worker.observation(self.key)
+                started = monotonic()
                 self.text, self.meta = self.worker.manual_or_cached(
                     self.settings,
                     self.options,
@@ -239,6 +335,17 @@ class EvidenceCycle:
                     self.team.emit,
                     key=self.key,
                     renew=renew,
+                )
+                self.audit["waits"].append(
+                    dict(
+                        kind="fetch",
+                        ms=round((monotonic() - started) * 1000),
+                        lock_wait_ms=self.meta.get("lock_wait_ms", 0),
+                        **{
+                            **flags,
+                            "lock_busy": self.meta.get("lock_busy", flags["lock_busy"]),
+                        },
+                    )
                 )
                 self.inline = (
                     self.meta.get("preparation_id") is None
@@ -290,6 +397,22 @@ class EvidenceCycle:
             if updated is not None:
                 research = updated
         self.budget.check()
+        if (
+            self.retired
+            and self.background
+            and self.options.collaborate
+            and self.team.snapshot.get("overview", {}).get("complete")
+        ):
+            frame = watch_review.quote_targets(self.team, self.background, self.clock())
+            frame["background_only"] = watch_review.background(
+                self.retired["decision"].get("tool_calls") or [], self.background
+            )
+            self.team.snapshot["candidate_frame"] = frame
+            research = (
+                (research or "")
+                + "\n背景研究候选及补采行情。background_only 为旧轮线索，不计入实时证据。旧草案已失效，请独立决策并重新读取所有必需工具。\n"
+                + json.dumps(frame, ensure_ascii=False)
+            )
         self.running = True
         self.budget.round_reason = "redecision" if self.retired else "initial"
         self.event("decision")
@@ -305,6 +428,11 @@ class EvidenceCycle:
             report
             and not report.get("complete")
             and (decision or {}).get("market_reason") != "expired"
+        ):
+            return None
+        if self.team.data.get("validation_issues") or (
+            (decision or {}).get("review_block")
+            and decision.get("market_reason") != "expired"
         ):
             return None
         if self.team.data.get("review", {}).get("verdict") in {"RECHECK", "BLOCK"}:
@@ -338,11 +466,43 @@ class EvidenceCycle:
                 and not self.inline
             ):
                 return "news_expired"
-            return None
-        if self.managed and final and not self.news_valid() and not self.inline:
+            # Missing news cannot mask an independently expiring market.
+        if (
+            self.managed
+            and final
+            and left["news"] > 0
+            and not self.news_valid()
+            and not self.inline
+        ):
             return "news_revised"
         if left.get("market", 9999) <= 0 or left.get("research", 9999) <= 0:
             return "market_expired"
+        margin = self.review_reserve()
+        actions = any(
+            isinstance((c.get("result") or {}).get("planned_action"), dict)
+            for c in (
+                self.budget.context.audit
+                + list((decision or {}).get("tool_calls") or [])
+            )
+        )
+        if (
+            margin
+            and min(left["task"], left.get("phase", 9999)) > margin + self.reserve()
+            and not self.team.data.get("review")
+        ):
+            if actions:
+                return "candidate_ready"
+            if (
+                not final
+                and any(
+                    c.get("name") in {"mx_screen_stocks", "mx_query_market"}
+                    and (c.get("result") or {}).get("ok")
+                    for c in self.budget.context.audit
+                )
+                and min(left.get("market", 9999), left.get("research", 9999))
+                <= margin + self.reserve()
+            ):
+                return "review_short"
         if not final:
             reserve = self.reserve()
             if (
@@ -350,7 +510,7 @@ class EvidenceCycle:
                 or left.get("research", 9999) <= reserve
             ):
                 return "market_short"
-            if left.get("news", 9999) <= reserve and not self.inline:
+            if 0 < left.get("news", 9999) <= reserve and not self.inline:
                 return "news_short"
         return None
 
@@ -365,6 +525,8 @@ class EvidenceCycle:
         self.prompt_id = prompt_id
         self.suppress_reason = None
         self.audit["renewals"] = 1
+        self.background = watch_review.candidates(decision.get("tool_calls") or [])
+        self.audit["background_candidates"] = len(self.background)
         self.retired = dict(
             reason=reason,
             decision=revisions.current_revision(decision),
@@ -380,6 +542,7 @@ class EvidenceCycle:
             "revisions",
             "answer",
             "validation_passed",
+            "validation_issues",
         ):
             self.team.data.pop(name, None)
         self.budget.market_validator = self.budget.snapshot_validator = None
@@ -426,6 +589,13 @@ class EvidenceCycle:
                 decision_age_seconds=round(age, 1) if age is not None else None,
             )
             self.budget.snapshot_validator = self.news_valid
+        reasons = list(self.team.data.get("validation_issues", []))
+        review = self.team.data.get("review") or {}
+        if review.get("verdict") in {"BLOCK", "RECHECK"}:
+            reasons.append(review["verdict"] + " · " + str(review.get("summary", "")))
+        if decision.get("review_block") != "。".join(reasons):
+            reasons.append(decision.get("review_block"))
+        reasons.append(self.suppress_reason)
         issue = self.suppress_reason
         if left.get("phase", 1) <= 0 or left.get("market", 1) <= 0:
             issue = (
@@ -447,15 +617,45 @@ class EvidenceCycle:
             self.team.data.setdefault("market_data_state", {}).update(
                 fresh=False, write_eligible_market=False
             )
-        elif left.get("research", 1) <= 0:
-            issue = "研究快照已过期，需重新核验"
-        elif not fresh:
-            issue = "后台资讯快照未就绪、已修订或过期，写操作需新鲜证据与新决策"
-        elif left["task"] <= 0:
-            issue = "任务时段已结束"
+            reasons.append(issue)
+        if left.get("research", 1) <= 0:
+            reasons.append("研究快照已过期，需重新核验")
+        if not fresh:
+            state = (self.meta or {}).get("background_snapshot_state")
+            if state == "ready":
+                state = "stale" if left["news"] <= 0 else "revised"
+            details = {
+                "pending": "尚未就绪",
+                "failed": "采集失败",
+                "stale": "已过期或时间无效",
+                "revised": "版本已变化",
+                "partial": "仅部分来源可用",
+            }
+            reasons.append(
+                "后台资讯"
+                + details.get(state, "未通过核验")
+                + "，写操作需新鲜证据与新决策"
+            )
+        if left["task"] <= 0:
+            reasons.append("任务时段已结束")
+        missing = [
+            name
+            for name in decision.get("missing_required_tools") or []
+            if name != "gotdx_overview" or not issue
+        ]
+        independent = any(reasons)
+        if missing:
+            reasons.append("必需数据未通过核验 " + "、".join(missing))
+        reasons = list(
+            dict.fromkeys(r for r in reasons if r and r != review.get("summary"))
+        )
+        decision["block_reasons"] = self.audit["block_reasons"] = reasons
+        issue = "。".join(reasons) or None
         plans = self.team.data.get("plans")
-        if issue and plans:
-            decision["review_block"] = self.team.data["blocked"] = issue
+        if issue and plans and independent:
+            decision["review_block"] = self.team.data["blocked"] = (
+                decision.get("review_block") or issue
+            )
             decision["plan_revisions"][-1]["status"] = "blocked"
         self.audit["eligible"] = bool(
             not issue

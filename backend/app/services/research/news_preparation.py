@@ -28,7 +28,7 @@ from app.db.models import (
 from app.services.runs.sources import merge_prefetched_contexts
 from app.services.service_values import SHANGHAI_TZ, _assume_utc
 
-from .budget import Budget, scope
+from .budget import Budget, BudgetExceeded, scope
 from .events import digest
 from .team import options_for
 
@@ -133,6 +133,8 @@ def _read_only_subset(context, meta, valid):
             used.append(key)
     for key, entry in list(meta["sources"].items()):
         if key not in valid:
+            if (entry.get("analysis_meta") or {}).get("status") == "background_pending":
+                continue
             meta["sources"][key] = dict(
                 source_key=key,
                 source_label=entry.get("source_label", key),
@@ -152,12 +154,19 @@ class NewsPreparationService:
         self.stop_event = Event()
         self.lock = Lock()
         self.collection = Lock()
+        self.warm_thread = None
+        self.warm_cancel = None
+        self.warm_key = None
+        self.partial = {}
+        self.slot_started = None
         self.thread = None
         self.cache = None
         # Only completed formal slots can satisfy a scheduled request. The
         # global latest value is retained for revision checks and legacy callers.
         self.slots = {}
         self.samples = {}
+        self.warm_samples = {}
+        self.history_loaded = False
         self.attempted = {}
         self.recent_seconds = {}
         self.active = False
@@ -176,6 +185,10 @@ class NewsPreparationService:
     def stop(self):
         self.active = False
         self.stop_event.set()
+        if self.warm_cancel:
+            self.warm_cancel.set()
+        if self.warm_thread and self.warm_thread.is_alive():
+            self.warm_thread.join(timeout=2)
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=2)
 
@@ -264,7 +277,27 @@ class NewsPreparationService:
             lead = min(
                 LEAD_SECONDS, max(5, options.max_age // 3), max(10, int(elapsed) + 5)
             )
-            warm = min(900, max(LEAD_SECONDS, int(elapsed) + lead + 15))
+            if not self.history_loaded:
+                # Timing only. Never restore a previous process's source evidence.
+                for row in db.scalars(
+                    select(NewsPreparationRecord)
+                    .order_by(NewsPreparationRecord.id.desc())
+                    .limit(24)
+                ):
+                    recorded = row.usage or {}
+                    if (
+                        recorded.get("preparation_stage") == "warm"
+                        and recorded.get("profile", fingerprint) == fingerprint
+                        and row.status in ("ready", "superseded")
+                    ):
+                        seconds = recorded.get("preparation_seconds")
+                        if isinstance(seconds, (float, int)) and seconds > 0:
+                            self.warm_samples.setdefault(fingerprint, []).append(
+                                seconds
+                            )
+                self.history_loaded = True
+            slow = max([elapsed] + self.warm_samples.get(fingerprint, [])[:5])
+            warm = min(options.seconds, max(LEAD_SECONDS, int(slow) + lead + 15))
             for row in db.scalars(
                 select(StrategySchedule).where(StrategySchedule.enabled.is_(True))
             ).all():
@@ -292,16 +325,21 @@ class NewsPreparationService:
                 )
                 if -300 <= delta <= slot_lead:
                     candidates.append((due, row.id, "slot"))
-                elif (
-                    options.incremental
-                    and slot_lead < delta <= warm
-                    and elapsed >= lead
-                ):
+                elif options.incremental and slot_lead < delta <= warm and slow >= lead:
                     candidates.append((due, row.id, "warm"))
-            for due, sid, stage_name in sorted(candidates):
+            for due, sid, stage_name in sorted(
+                candidates, key=lambda item: (item[2] == "warm", item[0], item[1])
+            ):
+                if (
+                    stage_name == "warm"
+                    and self.warm_thread
+                    and self.warm_thread.is_alive()
+                ):
+                    continue
                 key = (fingerprint, f"{sid}:{due.isoformat()}:{stage_name}")
-                if key not in self.attempted:
-                    return key, settings, options
+                with self.lock:
+                    if key not in self.attempted:
+                        return key, settings, options
         return None
 
     def _loop(self):
@@ -321,90 +359,176 @@ class NewsPreparationService:
                 selected = self._select_slot(datetime.now(timezone.utc))
                 if selected:
                     key, settings, options = selected
-                    self.prepare(key, settings, options, datetime.now(SHANGHAI_TZ))
+                    self.dispatch(key, settings, options, datetime.now(SHANGHAI_TZ))
             except Exception:
                 log.exception("Background news preparation failed")
             self.stop_event.wait(5)
 
-    def prepare(self, key, settings, options, at):
-        """No communication with brokerage. One independently budgeted source batch."""
-        from app.services.runs.news import prefetch_analysis_context
-
-        if not self.collection.acquire(blocking=False):
-            return
-        try:
-            if key in self.attempted:
+    def dispatch(self, key, settings, options, at):
+        """One speculative worker. The scheduler always remains available for formal work."""
+        if key[1].endswith(":warm"):
+            if self.warm_thread and self.warm_thread.is_alive():
                 return
-            # Keep bounded in-process slot deduplication. DB records persist cost.
-            cutoff = at.timestamp() - 86400
-            self.attempted = {
-                item: stamp for item, stamp in self.attempted.items() if stamp >= cutoff
-            }
-            with self.lock:
+            self.warm_thread = Thread(
+                target=self.prepare,
+                args=(key, settings, options, at),
+                daemon=True,
+                name="aniu-news-warm",
+            )
+            self.warm_thread.start()
+        else:
+            self.prepare(key, settings, options, at)
+
+    def _preempt(self):
+        if self.warm_cancel is not None:
+            self.warm_cancel.set()
+
+    def _start(self, key, at, warm):
+        with self.lock:
+            if key in self.attempted:
+                return None
+            cancel = Event()
+            if warm:
+                formal = (key[0], key[1][:-4] + "slot")
+                if self.warm_key or self.inflight or formal in self.attempted:
+                    return None
+                self.warm_key, self.warm_cancel = key, cancel
+            else:
+                self._preempt()
                 self.inflight = key
-                self.attempted[key] = at.timestamp()
-            with session_scope() as db:
-                row = NewsPreparationRecord(
-                    started_at=at.astimezone(timezone.utc),
-                    slot=key[1],
-                    status="running",
-                    usage={},
-                    source_status={},
-                )
-                db.add(row)
-                db.flush()
-                pid = row.id
-            started = monotonic()
-            budget = Budget(options, self.stop_event)
-            token = scope.set(budget)
-            context, meta, state = None, None, "failed"
-            try:
-                context, meta = prefetch_analysis_context(
-                    at, settings=settings, emit=None
-                )
-                budget.check()
-                state = "ready" if snapshot_complete(meta, settings) else "partial"
-            except Exception:
-                log.warning(
-                    "Background news preparation %s incomplete", pid, exc_info=True
-                )
-            finally:
-                scope.reset(token)
-            finished = datetime.now(timezone.utc)
-            usage = budget.report()
-            duration = round(monotonic() - started, 3)
-            usage["preparation_seconds"] = duration
-            usage["preparation_stage"] = "warm" if key[1].endswith(":warm") else "slot"
+                self.slot_started = at
+            self.attempted = {
+                k: v for k, v in self.attempted.items() if v >= at.timestamp() - 86400
+            }
+            self.attempted[key] = at.timestamp()
+            return cancel
+
+    def prepare(self, key, settings, options, at):
+        """Only formal batches share the on-demand reservation. Warm never holds it."""
+        warm = key[1].endswith(":warm")
+        if not warm and not self.collection.acquire(blocking=False):
+            return
+        cancel = None
+        try:
+            cancel = self._start(key, at, warm)
+            if cancel is None:
+                return
+            self._prepare(key, settings, options, at, warm, cancel)
+        finally:
+            if cancel is not None:
+                with self.lock:
+                    if warm:
+                        self.warm_key = self.warm_cancel = None
+                    else:
+                        self.inflight = self.slot_started = None
+                        self.partial.pop(key, None)
+            if not warm:
+                self.collection.release()
+
+    def _prepare(self, key, settings, options, at, warm, cancel):
+        from app.services.runs.news import assemble_sources, prefetch_analysis_context
+
+        with session_scope() as db:
+            row = NewsPreparationRecord(
+                started_at=at.astimezone(timezone.utc),
+                slot=key[1],
+                status="running",
+                usage={},
+                source_status={},
+            )
+            db.add(row)
+            db.flush()
+            pid = row.id
+        started = monotonic()
+        budget = Budget(options, self.stop_event)
+        if warm:
+            budget.yield_warm = cancel
+        else:
+            budget.limit_seconds(options.max_age)
+        lanes = {}
+        lane_lock = Lock()
+
+        def publish(result):
+            if warm:
+                return
+            # A ready lane can aid research immediately. It can never confer
+            # write eligibility while another configured source is outstanding.
+            with lane_lock:
+                lanes[result[0]] = result
+                parts = []
+                for name in configured(settings):
+                    placeholder = missing_meta(settings, "pending")["sources"][name]
+                    parts.append(lanes.get(name, (name, None, placeholder)))
+                text, detail = assemble_sources(parts, at)
+                with self.lock:
+                    self.partial[key] = (
+                        key[0],
+                        at,
+                        pid,
+                        text,
+                        deepcopy(detail),
+                        "partial",
+                        round(monotonic() - started, 3),
+                    )
+
+        budget.publish_news = publish
+        token = scope.set(budget)
+        context, meta, state = None, None, "failed"
+        try:
+            context, meta = prefetch_analysis_context(at, settings=settings, emit=None)
+            budget.check()
+            state = "ready" if snapshot_complete(meta, settings) else "partial"
+        except BudgetExceeded:
+            state = "superseded" if cancel.is_set() else "failed"
+        except Exception:
+            log.warning("Background news preparation %s incomplete", pid, exc_info=True)
+        finally:
+            scope.reset(token)
+        finished = datetime.now(timezone.utc)
+        usage = budget.report()
+        duration = round(monotonic() - started, 3)
+        usage.update(
+            preparation_seconds=duration,
+            preparation_stage="warm" if warm else "slot",
+            profile=key[0],
+        )
+        if cancel.is_set():
+            state = "superseded"
+        if state == "failed" and not warm and lanes:
+            with self.lock:
+                partial = self.partial.get(key)
+            if partial:
+                context, meta, state = partial[3:6]
+        statuses = {
+            k: (v.get("analysis_meta") or {}).get("status", "unknown")
+            for k, v in ((meta or {}).get("sources") or {}).items()
+        }
+        with session_scope() as db:
+            row = db.get(NewsPreparationRecord, pid)
+            row.finished_at, row.status, row.usage, row.source_status = (
+                finished,
+                state,
+                usage,
+                statuses,
+            )
+            db.add(row)
+        with self.lock:
             if state == "ready":
                 self.recent_seconds = {key[0]: duration}
-                if not key[1].endswith(":warm"):
+                if not warm:
                     self.samples = {
                         key[0]: (self.samples.get(key[0], []) + [duration])[-5:]
                     }
-            statuses = {
-                k: (v.get("analysis_meta") or {}).get("status", "unknown")
-                for k, v in ((meta or {}).get("sources") or {}).items()
-            }
-            with session_scope() as db:
-                row = db.get(NewsPreparationRecord, pid)
-                row.finished_at, row.status, row.usage, row.source_status = (
-                    finished,
-                    state,
-                    usage,
-                    statuses,
-                )
-                db.add(row)
-            # A newer failure cannot leave an older dual-source permission active.
-            with self.lock:
-                self.cache = (key[0], at, pid, context, deepcopy(meta), state, duration)
-                if key[1].endswith(":slot"):
-                    self.slots[key] = self.cache
-                    while len(self.slots) > 12:
-                        del self.slots[next(iter(self.slots))]
-        finally:
-            with self.lock:
-                self.inflight = None
-            self.collection.release()
+            if warm:
+                self.warm_samples[key[0]] = (
+                    [duration] + self.warm_samples.get(key[0], [])
+                )[:5]
+                return
+            self.cache = (key[0], at, pid, context, deepcopy(meta), state, duration)
+            if key[1].endswith(":slot"):
+                self.slots[key] = self.cache
+                while len(self.slots) > 12:
+                    del self.slots[next(iter(self.slots))]
 
     @staticmethod
     def current_lanes(meta, settings):
@@ -470,7 +594,11 @@ class NewsPreparationService:
     def consume(self, settings, options, now, *, key=None):
         """Never wait for inference. An incomplete batch is read-only."""
         with self.lock:
-            saved = self.slots.get(key) if key is not None else self.cache
+            saved = (
+                (self.slots.get(key) or self.partial.get(key))
+                if key is not None
+                else self.cache
+            )
         if (
             not saved
             or saved[0] != profile(settings, options)
@@ -506,13 +634,21 @@ class NewsPreparationService:
             return _read_only_subset(context, result, valid)
         return context, result
 
+    def observation(self, key):
+        with self.lock:
+            return dict(
+                producer=self.inflight == key and key is not None,
+                warm_active=self.warm_key is not None,
+                lock_busy=self.collection.locked(),
+            )
+
     def wait_slot(self, key, seconds, budget):
         """Only wait for an actual producer, never sleep through a missing slot."""
         end = monotonic() + max(0, seconds)
         while not self.stop_event.is_set():
             budget.check()
             with self.lock:
-                if key in self.slots or self.inflight != key:
+                if key in self.slots or key in self.partial or self.inflight != key:
                     break
             left = min(end - monotonic(), budget.remaining() - 1)
             if left <= 0:
@@ -522,11 +658,20 @@ class NewsPreparationService:
     def manual_or_cached(self, settings, options, now, emit, *, key=None, renew=False):
         from app.services.runs.news import prefetch_analysis_context
 
-        if not self.collection.acquire(blocking=False):
+        start = monotonic()
+        acquired = self.collection.acquire(blocking=False)
+        if not acquired:
             if key is None:
                 return None, missing_meta(settings, "pending")
-            return self.consume(settings, options, now, key=key)
+            text, meta = self.consume(settings, options, now, key=key)
+            return text, dict(
+                meta,
+                lock_busy=True,
+                lock_wait_ms=round((monotonic() - start) * 1000, 2),
+            )
         try:
+            with self.lock:
+                self._preempt()
             if key is not None:
                 # Claim a missed slot under the same single-flight lock. A
                 # deferred worker may have just finished while we acquired it.
@@ -535,7 +680,10 @@ class NewsPreparationService:
                     if not done:
                         self.attempted[key] = now.timestamp()
                 if done and not renew:
-                    return self.consume(settings, options, now, key=key)
+                    with self.lock:
+                        published = key in self.slots or self.inflight == key
+                    if published:
+                        return self.consume(settings, options, now, key=key)
             context, meta = prefetch_analysis_context(now, settings=settings, emit=emit)
             if not meta:
                 return None, missing_meta(settings, "failed")

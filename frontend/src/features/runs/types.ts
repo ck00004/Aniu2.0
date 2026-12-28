@@ -48,6 +48,7 @@ export interface BackendExecutionReportViewModel {
   unresolvedActions: Array<{ symbol: string, action: string, quantity: number, reason: string }>
   unresolvedCount: number
   missingRequiredTools: string[]
+  blockReasons?: string[]
   marketReason?: string | null
   dataValidationPassed: boolean
 }

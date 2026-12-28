@@ -6,6 +6,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from datetime import date, datetime
+from time import monotonic
 from typing import Any
 
 from app.core.prompt_templates import render_prompt_template, resolve_prompt_template
@@ -78,16 +79,28 @@ def prefetch_analysis_context(
                 )
 
     budget = scope.get()
+    def publish(provider):
+        result = collect(provider)
+        callback = getattr(budget, "publish_news", None)
+        if callback and result[2] is not None:
+            callback(result)
+        return result
+
     if budget and budget.options.parallel:
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="news") as pool:
             jobs = [
-                pool.submit(copy_context().run, collect, provider)
+                pool.submit(copy_context().run, publish, provider)
                 for provider in providers
             ]
             source_results = [job.result() for job in jobs]
     else:
-        source_results = [collect(p) for p in providers]
+        source_results = [publish(p) for p in providers]
 
+    return assemble_sources(source_results, current_time)
+
+
+def assemble_sources(source_results, current_time):
+    """Assemble only the lanes in this exact batch, in deterministic order."""
     used_texts: list[str] = []
     sources_meta: dict[str, Any] = {}
     configured_sources: list[str] = []
@@ -288,6 +301,23 @@ def analyze_news_source(
         }
 
     chunks = build_analysis_chunks(items)
+    budget = scope.get()
+    def measured(kind, index, **kwargs):
+        if not budget:
+            return llm_service.generate_text(**kwargs)
+        budget.check()
+        started = monotonic()
+        outcome = "failed"
+        try:
+            response = llm_service.generate_text(**kwargs)
+            budget.check()
+            outcome = "done"
+            return response
+        finally:
+            with budget.lock:
+                budget.news_steps.append(dict(source=source_label.lower(), kind=kind, index=index,
+                    chunks=len(chunks), ms=round((monotonic()-started)*1000), status=outcome))
+
     chunk_outputs: list[str] = []
     try:
         for index, chunk in enumerate(chunks, start=1):
@@ -296,7 +326,7 @@ def analyze_news_source(
                 stage="news",
                 message=f"正在分析 {source_label} 新闻（{index}/{len(chunks)}）",
             )
-            chunk_text, _request_payload, _response_payload = llm_service.generate_text(
+            chunk_text, _request_payload, _response_payload = measured("chunk", index,
                 model=str(getattr(settings, "llm_model", "") or ""),
                 base_url=str(getattr(settings, "llm_base_url", "") or ""),
                 api_key=str(getattr(settings, "llm_api_key", "") or ""),
@@ -332,7 +362,7 @@ def analyze_news_source(
             final_text = chunk_outputs[0]
         else:
             _emit("stage", stage="news", message=f"正在汇总 {source_label} 新闻诊断")
-            final_text, _request_payload, _response_payload = llm_service.generate_text(
+            final_text, _request_payload, _response_payload = measured("merge", 0,
                 model=str(getattr(settings, "llm_model", "") or ""),
                 base_url=str(getattr(settings, "llm_base_url", "") or ""),
                 api_key=str(getattr(settings, "llm_api_key", "") or ""),

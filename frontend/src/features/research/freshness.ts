@@ -1,4 +1,6 @@
 const text: Record<string,string> = {
+  review_deferred:'暂缓复核', review_start:'反方开始', review_end:'反方结束', review_short:'预留复核时间不足',
+  candidate_ready:'背景候选已形成', superseded:'预热已让位', done:'完成', chunk:'分块', merge:'合并',
   read_only:'已停止补查，本轮只读', start:'开始', research_done:'研究完成', waiting:'等待本时段批次', fetch:'补采资讯',
   decision:'送交主模型', retired:'原草案已作废', renewing:'重新采集', live_refresh:'重采实时数据',
   final:'决策核验', market_expired:'行情已过期', news_expired:'资讯已过期',
@@ -11,6 +13,11 @@ const text: Record<string,string> = {
   historical:'非已知交易日，仅作历史研究', task:'任务', news:'资讯', phase:'交易阶段', market:'行情', research:'研究快照',
 }
 export function evidenceLabel(value?:string|null) { return value ? text[value] ?? value : '—' }
+
+export function newsStep(step:{source:string,kind:string,index:number,chunks:number,ms:number,status:string}) {
+  const part = step.kind === 'chunk' ? '分块 '+step.index+'/'+step.chunks : '合并'
+  return [step.source.toUpperCase(),part,(step.ms/1000).toFixed(2)+' 秒',step.status==='done'?'完成':'未完成'].join(' · ')
+}
 
 export function remaining(seconds?:Record<string,number>) {
   return Object.entries(seconds ?? {}).map(([k,v])=>

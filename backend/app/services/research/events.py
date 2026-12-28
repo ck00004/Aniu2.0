@@ -6,12 +6,29 @@ import hashlib
 import json
 import re
 from datetime import datetime
+from functools import wraps
+from threading import RLock
 
 from sqlalchemy import func, select, update
 
 from app.db.database import session_scope
-from .lifecycle import states
 from app.db.models import NewsCheckpoint, NewsEvent
+
+from .lifecycle import states
+
+# Only serialize SQLite publication. Network and model calls hold no lock.
+_feed_locks = {"jin10": RLock(), "cls": RLock()}
+_other_lock = RLock()
+
+
+def serialized(method):
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        with _feed_locks.get(self.source, _other_lock):
+            return method(self, *args, **kwargs)
+
+    return guarded
+
 
 OVERLAP = 600
 SWEEP = 3600
@@ -94,7 +111,12 @@ class Feed:
                         )
                         self.last_sweep = cursor.last_sweep
 
+    @serialized
     def ingest(self, items, meta):
+        from .budget import scope
+
+        if (budget := scope.get()) is not None:
+            budget.check()
         match = (
             NewsEvent.feed == self.feed,
             NewsEvent.day == self.day,
@@ -118,6 +140,9 @@ class Feed:
                     published,
                 )
         with session_scope() as db:
+            cursor = db.get(NewsCheckpoint, self.feed)
+            if cursor and cursor.cutoff > self.cutoff:
+                raise ValueError("新批次已发布，旧采集结果不可回写")
             keys = list(incoming)
             active = {}
             for offset in range(0, len(keys), 500):
@@ -197,9 +222,22 @@ class Feed:
                 .limit(12)
             ).all()
             reviews = states(db, recent, self.cutoff)
-            inactive = (NewsEvent.feed == self.feed, NewsEvent.day == self.day, NewsEvent.active.is_(False))
-            invalidated = list(db.scalars(select(NewsEvent.id).where(*inactive).order_by(NewsEvent.id.desc()).limit(200)))
-            invalidated_total = int(db.scalar(select(func.count()).where(*inactive)) or 0)
+            inactive = (
+                NewsEvent.feed == self.feed,
+                NewsEvent.day == self.day,
+                NewsEvent.active.is_(False),
+            )
+            invalidated = list(
+                db.scalars(
+                    select(NewsEvent.id)
+                    .where(*inactive)
+                    .order_by(NewsEvent.id.desc())
+                    .limit(200)
+                )
+            )
+            invalidated_total = int(
+                db.scalar(select(func.count()).where(*inactive)) or 0
+            )
             meta.update(
                 invalidated_ids=invalidated,
                 invalidated_total=invalidated_total,
@@ -230,6 +268,7 @@ class Feed:
                 for r in rows
             ]
 
+    @serialized
     def checkpoint(self, summary, complete):
         # No progress on incomplete pages or failed analysis. Pending versions are retried.
         if not complete:
@@ -238,6 +277,25 @@ class Feed:
             current = db.get(NewsCheckpoint, self.feed)
             if current and current.cutoff > self.cutoff:
                 return
+            from .budget import scope
+
+            if (budget := scope.get()) is not None:
+                budget.check()
+            # A warm analysis finishing after the official fetch cannot commit
+            # an old version or mark the replacement events as analysed.
+            if hasattr(self, "revision"):
+                count, latest = db.execute(
+                    select(func.count(), func.max(NewsEvent.id)).where(
+                        NewsEvent.feed == self.feed,
+                        NewsEvent.day == self.day,
+                        NewsEvent.active.is_(True),
+                    )
+                ).one()
+                if (
+                    digest((self.feed, self.day, self.profile, count, latest))
+                    != self.revision
+                ):
+                    return
             for offset in range(0, len(self.ids), 500):
                 db.execute(
                     update(NewsEvent)
