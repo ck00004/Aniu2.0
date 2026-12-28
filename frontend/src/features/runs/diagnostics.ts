@@ -1,6 +1,16 @@
 import type { DiagnosticMetric, NewsSourceDiagnostic, RunDetail } from '../../types.ts'
 import { getNumberValue, getStringValue, isRecord } from './payload.ts'
 
+const background: Record<string, string> = {
+  background_pending: '本时段批次尚未就绪',
+  background_stale: '资讯快照已过期',
+  background_revised: '资讯已修订，需重新核验',
+  background_unavailable: '本时段来源不完整',
+  background_partial: '仅有部分资讯可用',
+  background_failed: '后台预处理失败',
+  background_interrupted: '后台预处理因服务重启中断',
+}
+
 function formatMetricNumber(value: number | null) {
   return typeof value === 'number' ? String(value) : null
 }
@@ -127,7 +137,7 @@ function getNewsSourceDiagnostic(sourceKey: string, meta: Record<string, unknown
     }
     metrics.push({
       label: '诊断状态',
-      value: statusLabelMap[analysisStatus] ?? analysisStatus,
+      value: background[analysisStatus] ?? statusLabelMap[analysisStatus] ?? analysisStatus,
       tone: analysisStatus === 'ok' || analysisStatus === 'cached' || analysisStatus === 'no_items' ? 'default' : 'warning',
     })
   }
@@ -139,7 +149,9 @@ function getNewsSourceDiagnostic(sourceKey: string, meta: Record<string, unknown
   }
 
   let summary = `已注入 ${label} 新闻上下文`
-  if (ok === false) {
+  if (analysisStatus && Object.prototype.hasOwnProperty.call(background, analysisStatus)) {
+    summary = background[analysisStatus]
+  } else if (ok === false) {
     summary = analysisError ? `拉取失败：${analysisError}` : '拉取失败'
   } else if (analysisError) {
     summary = `已拉取 ${label} 新闻，但诊断失败：${analysisError}`

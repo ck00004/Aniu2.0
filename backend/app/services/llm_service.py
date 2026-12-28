@@ -1070,6 +1070,10 @@ class LLMService:
 
         for iteration in range(_MAX_TOOL_ITERATIONS):
             _raise_if_cancelled(cancel_event)
+            if (budget := scope.get()) and budget.main_active() and budget.evidence_cycle:
+                if iteration:
+                    budget.round_reason = "tool_results" if tool_history else "empty_retry"
+                    budget.evidence_cycle.before_round(messages, response_history)
             iteration_payload = _apply_reasoning_options(
                 {
                     "model": model,

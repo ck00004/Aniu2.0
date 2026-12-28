@@ -1514,6 +1514,7 @@ class AniuService:
                 "schedule_id": schedule.id if schedule else None,
                 "schedule_name": schedule.name if schedule else None,
                 "slot_deadline": slot_deadline,
+                "evidence_due": retry_at if retry_number else due,
                 "slot": failed.slot_identity(db, schedule_id, due, slot_deadline, retry_number),
                 "system_prompt": settings.system_prompt,
                 "task_prompt": schedule.task_prompt if schedule else manual_task_prompt,
@@ -1683,33 +1684,23 @@ class AniuService:
                 team.data["slot"] = settings_snapshot["slot"]
             token = scope.set(team.budget)
             track(run_id, team.budget)
-            from app.services.research.news_preparation import news_preparation, configured
+            from app.services.research.news_preparation import news_preparation, configured, slot_key, missing_meta
+            from app.services.research.freshness import EvidenceCycle, RenewDecision
+            key = None
             if news_preparation.active and configured(settings):
                 if trigger_source == "schedule":
-                    prefetched_context, prefetched_context_meta = news_preparation.consume(settings, team.options, now_shanghai())
+                    if schedule_id is not None and settings_snapshot.get("evidence_due") is not None:
+                        key = slot_key(settings, team.options, schedule_id, settings.evidence_due)
+                        prefetched_context, prefetched_context_meta = news_preparation.consume(
+                            settings, team.options, now_shanghai(), key=key)
+                    else:
+                        prefetched_context, prefetched_context_meta = None, missing_meta(settings, "pending")
                 else:
                     prefetched_context, prefetched_context_meta = news_preparation.manual_or_cached(settings, team.options, now_shanghai(), _emit)
             else:
                 prefetched_context, prefetched_context_meta = self._prefetch_analysis_context(settings=settings, emit=_emit)
-            if isinstance(prefetched_context_meta, dict) and "background_snapshot_state" in prefetched_context_meta:
-                team.data["news_preparation"] = {k:prefetched_context_meta.get(k) for k in
-                    ("preparation_id","background_snapshot_state","background_age_seconds","background_cutoff",
-                     "preparation_seconds","used_sources")}
-
-                def fresh_for_retry():
-                    prep = team.data["news_preparation"]
-                    if prep["background_snapshot_state"] != "ready" or not prep["background_cutoff"]:
-                        return False
-                    at = datetime.fromisoformat(prep["background_cutoff"])
-                    wall = now_shanghai()
-                    return (at.date() == wall.date() and 0 <= (wall-at).total_seconds() < team.options.max_age
-                            and news_preparation.still_current(prefetched_context_meta, settings))
-
-                team.budget.retry_check = fresh_for_retry
+            cycle = EvidenceCycle(team, news_preparation, key, prefetched_context, prefetched_context_meta, now_shanghai)
             _check_aborted()
-            primary_prefetched_context_meta = self._select_primary_prefetched_context_meta(
-                prefetched_context_meta
-            )
             if not settings.mx_api_key:
                 raise RuntimeError("未配置 MX API Key，请先在设置页保存后再运行。")
             client = MXClient(api_key=settings.mx_api_key)
@@ -1730,128 +1721,118 @@ class AniuService:
                     )
             try:
                 research_context = team.collect(client, prefetched_context_meta or {})
-                refreshed = team.refresh_before_decision(client, prefetched_context_meta or {})
-                if refreshed is not None:
-                    research_context = refreshed
-                settings.research_memory = team.snapshot.get("memory", [])
-                if research_context:
-                    prefetched_context = sources.merge_prefetched_contexts(prefetched_context, research_context)
-                _emit("stage", stage="llm", message="正在调用大模型")
-                session_context = self._prepare_persistent_session_context(
-                    run_id=run_id,
-                    settings=settings,
-                    trigger_source=trigger_source,
-                    schedule_id=schedule_id,
-                    prefetched_context=prefetched_context,
-                    prefetched_context_meta=prefetched_context_meta,
-                )
-                _planning_tool_executor = self._build_planning_tool_executor(
-                    settings=settings,
-                    client=client,
-                    run_id=run_id,
-                )
-
-                decision, llm_request, llm_response, runtime_trace = (
-                    self._run_agent_with_optional_tool_executor(
-                        app_settings=settings,
+                while True:
+                    prefetched_context, prefetched_context_meta, research_context = cycle.handover(client, research_context)
+                    primary_prefetched_context_meta = self._select_primary_prefetched_context_meta(prefetched_context_meta)
+                    settings.research_memory = team.snapshot.get("memory", [])
+                    if research_context:
+                        prefetched_context = sources.merge_prefetched_contexts(prefetched_context, research_context)
+                    _emit("stage", stage="llm", message="正在调用大模型")
+                    session_context = self._prepare_persistent_session_context(
+                        run_id=run_id,
+                        settings=settings,
+                        trigger_source=trigger_source,
+                        schedule_id=schedule_id,
+                        prefetched_context=prefetched_context,
+                        prefetched_context_meta=prefetched_context_meta,
+                    )
+                    _planning_tool_executor = self._build_planning_tool_executor(
+                        settings=settings,
                         client=client,
-                        messages=session_context.messages,
-                        emit=_emit,
-                        tool_executor=_planning_tool_executor,
-                        cancel_event=cancel_event,
+                        run_id=run_id,
                     )
-                )
-                _check_aborted()
-                (
-                    decision,
-                    llm_request,
-                    llm_response,
-                    runtime_trace,
-                    _,
-                ) = self._enforce_self_select_consistency(
-                    settings=settings,
-                    client=client,
-                    decision=decision,
-                    llm_request=llm_request,
-                    llm_response=llm_response,
-                    runtime_trace=runtime_trace,
-                    emit=_emit,
-                    tool_executor=_planning_tool_executor,
-                )
-                (
-                    decision,
-                    llm_request,
-                    llm_response,
-                    runtime_trace,
-                    _,
-                ) = self._enforce_trade_consistency(
-                    settings=settings,
-                    client=client,
-                    decision=decision,
-                    llm_request=llm_request,
-                    llm_response=llm_response,
-                    runtime_trace=runtime_trace,
-                    emit=_emit,
-                    tool_executor=_planning_tool_executor,
-                )
 
-                # 补丁 E：必需读取工具检查（覆盖全部轮次的合并 tool_calls，
-                # 含一致性 followup 的调用）。缺失时先给模型一次补充调用
-                # 机会，仍缺失则禁止依赖缺失数据的写操作。
-                (
-                    decision,
-                    llm_request,
-                    llm_response,
-                    runtime_trace,
-                ) = self._enforce_required_tools(
-                    settings=settings,
-                    client=client,
-                    decision=decision,
-                    llm_request=llm_request,
-                    llm_response=llm_response,
-                    runtime_trace=runtime_trace,
-                    emit=_emit,
-                    tool_executor=_planning_tool_executor,
-                )
-
-                if getattr(settings, "run_type", "analysis") == "analysis":
-                    team.budget.context.searches.required_verified = (
-                        "mx_search_news" not in missing_required_tools("analysis", decision)
-                    )
-                decision = revisions.current_revision(decision)
-                team.validate(decision)
-                team.recheck_watch(client, decision)
-                preparation = team.data.get("news_preparation") or {}
-                if preparation:
-                    fresh = preparation.get("background_snapshot_state") == "ready"
-                    if fresh:
-                        age = (now_shanghai() - datetime.fromisoformat(preparation["background_cutoff"])).total_seconds()
-                        fresh = 0 <= age < team.options.max_age and news_preparation.still_current(prefetched_context_meta,settings)
-                        if fresh:
-                            # A slow revision query must not extend the original cutoff.
-                            age = (now_shanghai() - datetime.fromisoformat(preparation["background_cutoff"])).total_seconds()
-                            fresh = 0 <= age < team.options.max_age
-                        if fresh:
-                            # The evidence must still be valid when the runner is reached.
-                            team.budget.deadline = min(team.budget.deadline, time.monotonic() + team.options.max_age - age)
-                            cutoff = datetime.fromisoformat(preparation["background_cutoff"])
-
-                            def news_valid():
-                                if not news_preparation.still_current(prefetched_context_meta, settings):
-                                    return False
-                                wall = now_shanghai()
-                                return (cutoff.date() == wall.date()
-                                        and 0 <= (wall - cutoff).total_seconds() < team.options.max_age)
-
-                            team.budget.snapshot_validator = news_valid
-                    if preparation.get("background_cutoff"):
-                        preparation["decision_age_seconds"] = round(
-                            (now_shanghai() - datetime.fromisoformat(preparation["background_cutoff"])).total_seconds(), 1
+                    decision = llm_request = llm_response = None
+                    try:
+                        decision, llm_request, llm_response, runtime_trace = (
+                            self._run_agent_with_optional_tool_executor(
+                                app_settings=settings,
+                                client=client,
+                                messages=session_context.messages,
+                                emit=_emit,
+                                tool_executor=_planning_tool_executor,
+                                cancel_event=cancel_event,
+                            )
                         )
-                    preparation["write_eligible"] = bool(fresh)
-                    if not fresh and actions.extract_planned_actions(decision.get("tool_calls")):
-                        decision["review_block"] = "后台资讯快照未就绪、已修订或过期，写操作需新鲜证据与新决策"
-                        team.data["blocked"] = decision["review_block"]
+                        _check_aborted()
+                        team.budget.round_reason = "self_select"
+                        (
+                            decision,
+                            llm_request,
+                            llm_response,
+                            runtime_trace,
+                            _,
+                        ) = self._enforce_self_select_consistency(
+                            settings=settings,
+                            client=client,
+                            decision=decision,
+                            llm_request=llm_request,
+                            llm_response=llm_response,
+                            runtime_trace=runtime_trace,
+                            emit=_emit,
+                            tool_executor=_planning_tool_executor,
+                        )
+                        team.budget.round_reason = "trade"
+                        (
+                            decision,
+                            llm_request,
+                            llm_response,
+                            runtime_trace,
+                            _,
+                        ) = self._enforce_trade_consistency(
+                            settings=settings,
+                            client=client,
+                            decision=decision,
+                            llm_request=llm_request,
+                            llm_response=llm_response,
+                            runtime_trace=runtime_trace,
+                            emit=_emit,
+                            tool_executor=_planning_tool_executor,
+                        )
+
+                        # 补丁 E：必需读取工具检查（覆盖全部轮次的合并 tool_calls，
+                        # 含一致性 followup 的调用）。缺失时先给模型一次补充调用
+                        # 机会，仍缺失则禁止依赖缺失数据的写操作。
+                        team.budget.round_reason = "required_tools"
+                        (
+                            decision,
+                            llm_request,
+                            llm_response,
+                            runtime_trace,
+                        ) = self._enforce_required_tools(
+                            settings=settings,
+                            client=client,
+                            decision=decision,
+                            llm_request=llm_request,
+                            llm_response=llm_response,
+                            runtime_trace=runtime_trace,
+                            emit=_emit,
+                            tool_executor=_planning_tool_executor,
+                        )
+
+                        if getattr(settings, "run_type", "analysis") == "analysis":
+                            team.budget.context.searches.required_verified = (
+                                "mx_search_news" not in missing_required_tools("analysis", decision)
+                            )
+                    except RenewDecision as restart:
+                        previous = dict(decision or {}, tool_calls=list(team.budget.context.audit))
+                        cycle.retire(str(restart), previous, {"messages": restart.messages} if restart.messages else llm_request,
+                                     self._merge_llm_response_payloads(llm_response, {"responses": restart.responses}),
+                                     session_context.prompt_message_id)
+                        continue
+                    decision = cycle.number(decision)
+                    reason = cycle.reason(decision, final=True)
+                    if not reason:
+                        team.validate(decision)
+                        team.recheck_watch(client, decision)
+                        reason = cycle.reason(decision, final=True)
+                    if reason:
+                        cycle.retire(reason, decision, llm_request, llm_response, session_context.prompt_message_id)
+                        continue
+                    cycle.finish(decision)
+                    if cycle.retired:
+                        llm_response = self._merge_llm_response_payloads(cycle.responses, llm_response)
+                    break
                 if team.options.collaborate and team.data["plans"]:
                     team.save()
                     team.budget.check()
@@ -1922,6 +1903,8 @@ class AniuService:
                 "execution_summary": execution_summary,
                 "execution_report": execution_report_payload,
             }
+            if cycle.retired:
+                skill_payloads["retired_decision"] = cycle.retired
             persisted_trade_orders = [
                 {
                     "symbol": action.get("symbol"),
@@ -2314,7 +2297,7 @@ class AniuService:
                         external_attempt |= bool(getattr(locals().get("outcome"), "executed", []))
                         external_attempt |= bool(getattr(run, "executed_actions", None))
                         deterministic = isinstance(exc, ContextBudgetExceeded) or getattr(exc, "error_code", None) == "context_overflow"
-                        if team and team.budget.context.searches.deterministic:
+                        if team and (team.budget.context.searches.deterministic or getattr(team.budget.evidence_cycle, "retired", None)):
                             deterministic = True
                         if (not deterministic and automation_phase != "execution"
                                 and not external_attempt and deadline is not None and retry_at < deadline
@@ -3580,7 +3563,8 @@ class AniuService:
         budget = scope.get()
         known_news_failure = (missing == {"mx_search_news"} and budget
                               and budget.context.searches.deterministic)
-        if isinstance(messages, list) and messages and not known_news_failure:
+        if (isinstance(messages, list) and messages and not known_news_failure
+                and not (budget and budget.evidence_cycle and budget.evidence_cycle.skip_followup(decision))):
             _emit(
                 "stage",
                 stage="llm",
@@ -3728,7 +3712,9 @@ class AniuService:
         )
 
         messages = runtime_trace.get("messages") if isinstance(runtime_trace, dict) else None
-        if not isinstance(messages, list) or not messages:
+        budget = scope.get()
+        if (not isinstance(messages, list) or not messages or
+                (budget and budget.evidence_cycle and budget.evidence_cycle.skip_followup(decision))):
             normalized_decision["final_answer"] = self._finalize_self_select_consistency(
                 final_answer,
                 planned_actions,
@@ -3878,7 +3864,9 @@ class AniuService:
         )
 
         messages = runtime_trace.get("messages") if isinstance(runtime_trace, dict) else None
-        if not isinstance(messages, list) or not messages:
+        budget = scope.get()
+        if (not isinstance(messages, list) or not messages or
+                (budget and budget.evidence_cycle and budget.evidence_cycle.skip_followup(decision))):
             normalized_decision["final_answer"] = self._finalize_trade_consistency(
                 final_answer,
                 planned_actions,
@@ -4347,6 +4335,16 @@ class AniuService:
                 **({"news_blocks": news_blocks} if news_blocks else {}),
             },
         )
+        budget = scope.get()
+        previous_id = getattr(budget.evidence_cycle, "prompt_id", None) if budget else None
+        if previous_id is not None:
+            previous = db.get(ChatMessageRecord, previous_id)
+            if (previous is None or previous.session_id != session.id or previous.run_id != run_id
+                    or previous.role != "user" or previous.source != "automation_run"):
+                raise RuntimeError("重新决策的会话归属无法核验")
+            previous.content = record.content
+            previous.meta_payload = record.meta_payload
+            record = previous
         db.add(record)
         db.flush()
         session.last_message_at = now_utc()

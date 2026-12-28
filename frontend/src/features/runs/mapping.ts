@@ -259,6 +259,7 @@ export function runsForShanghaiDay(items: RunSummary[], day: Date) {
 export function mapRunSummaryToViewModel(summary: RunSummary): AnalysisRunViewModel {
   return {
     id: summary.id,
+    interrupted: !!summary.error_message?.includes("服务重启"),
     analysisType: getRunTypeText(summary),
     startTime: summary.started_at,
     endTime: summary.finished_at,
@@ -310,6 +311,7 @@ export function mapRunDetailToViewModel(detail: RunDetail): AnalysisRunViewModel
 
   return {
     id: detail.id,
+    interrupted: !!detail.error_message?.includes("服务重启"),
     analysisType: getRunTypeText(detail),
     startTime: detail.started_at,
     endTime: detail.finished_at,

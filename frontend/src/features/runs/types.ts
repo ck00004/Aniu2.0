@@ -1,6 +1,7 @@
 import type { ApiDetail, DiagnosticMetric, NewsSourceDiagnostic, RawToolPreview, TradeDetail } from '../../types.ts'
 
 export interface AnalysisRunViewModel {
+  interrupted?: boolean
   id: number
   analysisType: string
   startTime: string
@@ -47,6 +48,7 @@ export interface BackendExecutionReportViewModel {
   unresolvedActions: Array<{ symbol: string, action: string, quantity: number, reason: string }>
   unresolvedCount: number
   missingRequiredTools: string[]
+  marketReason?: string | null
   dataValidationPassed: boolean
 }
 

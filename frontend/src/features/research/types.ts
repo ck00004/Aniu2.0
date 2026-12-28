@@ -23,6 +23,9 @@ export interface NewsInput {
   references: number
 }
 export interface ContextRound {
+  elapsed_ms?:number
+  request_reason?:string
+  seconds_left?:Record<string,number>
   status:'blocked'|'sent'|'failed'|'done'
   reason?:string|null
   definitions:number
@@ -45,6 +48,7 @@ export interface MxNewsCall {
   saved:number, delivered:boolean
 }
 export interface Usage {
+  repeat_counts?:Record<string,number>
   mx_news?: MxNewsCall[] | null
   mx_news_verified?: boolean | null
   context_rounds?: ContextRound[]
@@ -101,6 +105,9 @@ export interface Regime {
 }
 export interface RegimeHistory {rows:Regime[],validation:{phase:string,count:number,mean:number,positive:number}[]}
 export interface RecordDetail {
+  freshness?:{ max_age:number, eligible?:boolean, reason?:string, remaining?:number, renewals:number, slot?:string|null,
+    events:{stage:string, reason?:string|null, at:string, preparation_id?:number|null,
+      state?:string|null, market_at?:string|null, seconds:Record<string,number>}[] }
   slot?:{schedule_id:number,original_due?:string|null,retry:number,prior_run?:number,deadline:string}
   dossiers?: {id:string,action:string,symbol:string,quantity:number,reason:string,evidence_ids:string[],review_refs:string[],status:string}[]
   tracking?: Record<string,{origin?:{plan:string,run:number,time:string,price:number,remaining:number,reason:string,evidence:string[]}[], held_days?:number,since:string,days:number,initial?:Idea,latest?:Idea,peak:number|null,trough:number|null,next_check:string,timeline:{run:number,time:string,stance:string,ratio:number|null,volume:number}[]}>

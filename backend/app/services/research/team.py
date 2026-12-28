@@ -406,6 +406,22 @@ def market_expiry(as_of, max_age):
     return None
 
 
+def market_reason(report, expiry=None):
+    """Retain the acquisition failure even when its timestamp is also missing."""
+    issues = report.get("issues", [])
+    if any("非已知交易日" in item for item in issues):
+        return "non_trading"
+    if any("清单" in item for item in issues):
+        return "watch_changed"
+    if not report.get("quotes") and not report.get("complete") and report.get("total") != 0:
+        return "upstream"
+    if expiry:
+        if "跨" in expiry:
+            return "phase"
+        return "invalid_time" if "时间" in expiry else "expired"
+    return "incomplete"
+
+
 class Team:
     def __init__(self, run_id, settings, emit, cancel):
         self.run_id, self.settings, self.emit = run_id, settings, emit
@@ -478,9 +494,7 @@ class Team:
         self.snapshot.setdefault("missing", []).append(name)
         return {}
 
-    @calling("research")
-    def collect(self, client, sources):
-        self.budget.check()
+    def set_feeds(self, sources):
         self.snapshot["feeds"] = [
             dict(
                 source=k,
@@ -496,6 +510,24 @@ class Team:
             )
             for k, v in (sources.get("sources") or {}).items()
         ]
+
+    def live_frame(self, client, sources):
+        """Reacquire the entire live frame. Role opinions are background only."""
+        before = self.snapshot.get("as_of")
+        task = self.snapshot.get("task")
+        self.snapshot.clear()
+        if task is not None:
+            self.snapshot["task"] = task
+        if self.notes:
+            self.snapshot["background_research_at"] = self.data.setdefault("background_research_at", before)
+        self.budget.snapshot_start = None
+        self.emit("stage", stage="research", message="重采实时行情与账户，独立研究意见仅作背景")
+        return self.collect(client, sources, live_only=True)
+
+    @calling("research")
+    def collect(self, client, sources, *, live_only=False):
+        self.budget.check()
+        self.set_feeds(sources)
         self.snapshot["as_of"] = datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds")
         config = get_settings()
         context = ""
@@ -663,7 +695,9 @@ class Team:
                 log.warning("Research stage failed: %s", key, exc_info=True)
                 return {"error": "分析不可用，未获得可校验证据"}
 
-        if self.options.parallel:
+        if live_only:
+            context += "背景研究时间 " + str(self.snapshot.get("background_research_at")) + "，意见不等同当前行情或账户证据。\n"
+        elif self.options.parallel:
             with ThreadPoolExecutor(
                 max_workers=3, thread_name_prefix="research"
             ) as pool:
@@ -769,6 +803,7 @@ class Team:
             decision["plan_revisions"][-1]["status"] = "blocked"
             report["complete"] = False
             report["issues"].append(reason)
+            decision["market_reason"] = market_reason(report, reason)
 
     def validate(self, decision):
         self.budget.check()
@@ -805,6 +840,7 @@ class Team:
                 state["fresh"] = False
                 state["write_eligible_market"] = False
                 decision["data_validation_passed"] = False
+                decision["market_reason"] = market_reason(report, issue)
                 decision["missing_required_tools"] = sorted(
                     set(decision.get("missing_required_tools") or [])
                     | {"gotdx_overview"}
@@ -880,6 +916,7 @@ class Team:
             if issue:
                 reason = issue
                 report["issues"].append(issue)
+                decision["market_reason"] = market_reason(report, issue)
                 report["complete"] = False
                 self.data.setdefault("market_data_state", {}).update(fresh=False, write_eligible_market=False)
                 self.data["validation_passed"] = decision["data_validation_passed"] = False

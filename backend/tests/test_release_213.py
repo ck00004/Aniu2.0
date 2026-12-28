@@ -65,7 +65,7 @@ def get(api, mid):
 
 
 def test_release_and_observation_boundary(api, clock):
-    assert api.get("/health").json()["version"] == "2.1.6"
+    assert api.get("/health").json()["version"] == "2.1.7"
     mid = add("盘面分歧", stamp=BASE + timedelta(hours=9, minutes=59))
     clock._now_utc = lambda: BASE + timedelta(hours=9, minutes=59, seconds=59)
     assert not read("盘面")

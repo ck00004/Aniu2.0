@@ -12,9 +12,12 @@
     <details v-for="(r,i) in usage.context_rounds" :key="i" :open="r.status==='blocked'">
       <summary>
         <span :class="{'rd-warn':r.reason}">第 {{i+1}} 轮 · {{roundStatus(r)}}</span>
+        <span v-if="r.request_reason">{{evidenceLabel(r.request_reason)}}</span>
+        <span v-if="r.elapsed_ms!=null">{{(r.elapsed_ms / 1000).toFixed(2)}} 秒</span>
         <span>输入 {{r.input.toLocaleString()}} / {{r.limit.toLocaleString()}}</span>
         <span>消耗 {{r.tokens==null?'—':(r.estimated?'约 ':'')+r.tokens.toLocaleString()}}</span>
       </summary>
+      <p v-if="r.seconds_left">发起时剩余时间 · {{ remaining(r.seconds_left) }}</p>
       <p>工具定义 {{r.definitions.toLocaleString()}} · 消息 {{(r.input-r.definitions).toLocaleString()}}
         <span v-if="r.remaining!=null"> · 已用 {{r.used?.toLocaleString()}} · 并发预留 {{r.reserved?.toLocaleString()}} · 总预算剩余 {{r.remaining.toLocaleString()}}</span>
       </p>
@@ -48,6 +51,10 @@
     <p v-if="!Object.keys(usage.stages).length">暂无已完成的模型请求。</p>
     <details v-if="usage.events?.length">
       <summary>调用时间线 · 最近 {{usage.events.length}} 个节点</summary>
+      <div v-if="usage.repeat_counts && Object.keys(usage.repeat_counts).length" class="rd-refs">
+        <span>同角色同参数重复调用（含必要复核）</span>
+        <span v-for="(n,k) in usage.repeat_counts" :key="k">{{k}} × {{n}}</span>
+      </div>
       <div class="rd-refs"><span v-for="(n,k) in usage.tool_counts" :key="k">{{label(String(k))}} · {{n}} 次工具调用</span></div>
       <table><thead><tr><th>相对开始</th><th>角色</th><th>事件</th><th>模型 / 工具</th></tr></thead>
         <tbody><tr v-for="(e,i) in usage.events" :key="i"><td>{{(e.ms/1000).toFixed(2)}} s</td><td>{{label(e.role)}}</td><td>{{eventNames[e.kind]||e.kind}}</td><td>{{e.name}}</td></tr></tbody></table>
@@ -55,6 +62,7 @@
   </section>
 </template>
 <script setup lang="ts">
+import {evidenceLabel,remaining} from './freshness'
 import {contextSummary,roundStatus} from './contextUsage'
 import {computed} from 'vue'
 import NewsUsage from './NewsUsage.vue'

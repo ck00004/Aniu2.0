@@ -53,6 +53,8 @@ def profile(settings, options):
             [getattr(settings, k, None) for k in RELEVANT],
             options.models,
             options.incremental,
+            options.effort,
+            options.max_age,
         )
     )
 
@@ -63,6 +65,14 @@ def configured(settings):
         for key in ("jin10", "cls")
         if str(getattr(settings, f"{key}_api_base_url", "") or "").strip()
     ]
+
+
+def slot_key(settings, options, sid, due):
+    if sid is None or due is None or due.tzinfo is None:
+        raise ValueError("定时资讯缺少可核验的时段")
+    return profile(
+        settings, options
+    ), f"{sid}:{due.astimezone(timezone.utc).isoformat()}:slot"
 
 
 def missing_meta(settings, state, *, age=None, preparation_id=None):
@@ -80,7 +90,12 @@ def missing_meta(settings, state, *, age=None, preparation_id=None):
                 ok=False,
                 incomplete=True,
                 analysis_meta={"status": "background_" + state, "ok": False},
-                error="后台资讯快照尚未就绪或已过期，不能当作当前有效证据",
+                error={
+                    "stale": "本时段资讯已过期，禁止使用旧证据",
+                    "pending": "本时段正式批次尚未就绪，未使用其他时段的缓存",
+                    "revised": "来源内容已修订，需重新核验",
+                    "failed": "本时段预处理失败",
+                }.get(state, "本时段来源不完整，不能作为有效证据"),
             )
             for key in sources
         },
@@ -123,7 +138,7 @@ def _read_only_subset(context, meta, valid):
                 source_label=entry.get("source_label", key),
                 ok=False,
                 incomplete=True,
-                analysis_meta={"status": "unavailable"},
+                analysis_meta={"status": "background_unavailable"},
                 error="本路资讯缺失、不完整或已修订，不得用于交叉确认",
             )
     meta.update(
@@ -139,6 +154,10 @@ class NewsPreparationService:
         self.collection = Lock()
         self.thread = None
         self.cache = None
+        # Only completed formal slots can satisfy a scheduled request. The
+        # global latest value is retained for revision checks and legacy callers.
+        self.slots = {}
+        self.samples = {}
         self.attempted = {}
         self.recent_seconds = {}
         self.active = False
@@ -203,7 +222,7 @@ class NewsPreparationService:
             or due.astimezone(SHANGHAI_TZ).date() != now.astimezone(SHANGHAI_TZ).date()
         ):
             return False
-        key = (profile(settings, options), f"{sid}:{due.isoformat()}:slot")
+        key = slot_key(settings, options, sid, due)
         with self.lock:
             # A completed, failed or partial attempt is final for this slot.
             # Let the ordinary consume() and execution checks enforce freshness.
@@ -211,7 +230,7 @@ class NewsPreparationService:
                 return False
             if self.inflight and key != self.inflight:
                 return False
-            saved = self.cache
+            saved = self.slots.get(key)
         if (
             saved
             and saved[0] == key[0]
@@ -237,7 +256,11 @@ class NewsPreparationService:
             fingerprint = profile(settings, options)
             # Incremental sources can warm their checkpoint ahead of a slow slot.
             # Always perform a separate near-slot fetch with its own real cutoff.
-            elapsed = self.recent_seconds.get(fingerprint, LEAD_SECONDS)
+            # A fast cache hit must not erase evidence of a slow provider.
+            recent = self.samples.get(fingerprint, [])
+            elapsed = max(
+                recent, default=self.recent_seconds.get(fingerprint, LEAD_SECONDS)
+            )
             lead = min(
                 LEAD_SECONDS, max(5, options.max_age // 3), max(10, int(elapsed) + 5)
             )
@@ -354,6 +377,10 @@ class NewsPreparationService:
             usage["preparation_stage"] = "warm" if key[1].endswith(":warm") else "slot"
             if state == "ready":
                 self.recent_seconds = {key[0]: duration}
+                if not key[1].endswith(":warm"):
+                    self.samples = {
+                        key[0]: (self.samples.get(key[0], []) + [duration])[-5:]
+                    }
             statuses = {
                 k: (v.get("analysis_meta") or {}).get("status", "unknown")
                 for k, v in ((meta or {}).get("sources") or {}).items()
@@ -370,6 +397,10 @@ class NewsPreparationService:
             # A newer failure cannot leave an older dual-source permission active.
             with self.lock:
                 self.cache = (key[0], at, pid, context, deepcopy(meta), state, duration)
+                if key[1].endswith(":slot"):
+                    self.slots[key] = self.cache
+                    while len(self.slots) > 12:
+                        del self.slots[next(iter(self.slots))]
         finally:
             with self.lock:
                 self.inflight = None
@@ -415,8 +446,15 @@ class NewsPreparationService:
             latest = self.cache
             if (
                 latest
-                and meta.get("preparation_id")
-                and latest[2] != meta["preparation_id"]
+                and latest[2] != meta.get("preparation_id")
+                and (
+                    meta.get("preparation_id")
+                    or (
+                        meta.get("background_cutoff")
+                        and latest[1]
+                        >= datetime.fromisoformat(meta["background_cutoff"])
+                    )
+                )
             ):
                 if latest[5] != "ready":
                     return False
@@ -429,16 +467,23 @@ class NewsPreparationService:
                         return False
         return True
 
-    def consume(self, settings, options, now):
+    def consume(self, settings, options, now, *, key=None):
         """Never wait for inference. An incomplete batch is read-only."""
         with self.lock:
-            saved = self.cache
-        if not saved or saved[0] != profile(settings, options):
+            saved = self.slots.get(key) if key is not None else self.cache
+        if (
+            not saved
+            or saved[0] != profile(settings, options)
+            or (key and key[0] != saved[0])
+        ):
             return None, missing_meta(settings, "pending")
         _, at, pid, context, meta, state, duration = saved
         age = (now - at).total_seconds()
         if now.date() != at.date() or not 0 <= age < options.max_age:
-            return None, missing_meta(settings, "stale", age=age, preparation_id=pid)
+            return None, dict(
+                missing_meta(settings, "stale", age=age, preparation_id=pid),
+                background_cutoff=at.isoformat(),
+            )
         if state == "failed" or not meta:
             return None, missing_meta(settings, "failed", age=age, preparation_id=pid)
         valid = self.current_lanes(meta, settings)
@@ -461,12 +506,36 @@ class NewsPreparationService:
             return _read_only_subset(context, result, valid)
         return context, result
 
-    def manual_or_cached(self, settings, options, now, emit):
+    def wait_slot(self, key, seconds, budget):
+        """Only wait for an actual producer, never sleep through a missing slot."""
+        end = monotonic() + max(0, seconds)
+        while not self.stop_event.is_set():
+            budget.check()
+            with self.lock:
+                if key in self.slots or self.inflight != key:
+                    break
+            left = min(end - monotonic(), budget.remaining() - 1)
+            if left <= 0:
+                break
+            self.stop_event.wait(min(0.25, left))
+
+    def manual_or_cached(self, settings, options, now, emit, *, key=None, renew=False):
         from app.services.runs.news import prefetch_analysis_context
 
         if not self.collection.acquire(blocking=False):
-            return self.consume(settings, options, now)
+            if key is None:
+                return None, missing_meta(settings, "pending")
+            return self.consume(settings, options, now, key=key)
         try:
+            if key is not None:
+                # Claim a missed slot under the same single-flight lock. A
+                # deferred worker may have just finished while we acquired it.
+                with self.lock:
+                    done = key in self.attempted
+                    if not done:
+                        self.attempted[key] = now.timestamp()
+                if done and not renew:
+                    return self.consume(settings, options, now, key=key)
             context, meta = prefetch_analysis_context(now, settings=settings, emit=emit)
             if not meta:
                 return None, missing_meta(settings, "failed")

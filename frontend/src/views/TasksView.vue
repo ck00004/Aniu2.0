@@ -180,6 +180,9 @@
         </button>
       </div>
 
+      <div v-if="!liveVisible && selectedRun?.interrupted" class="blocked-note" role="status">
+        <CircleAlert :size="16" /> 服务重启中断了本轮任务，请核实执行记录。
+      </div>
       <div v-if="!liveVisible && pane === 'analysis' && !activePreview && displayBackendExecutionReport?.blockedActions.length"
         class="blocked-note" role="status">
         <CircleAlert :size="16" />
@@ -411,7 +414,7 @@
               未落地计划动作 {{ displayBackendExecutionReport.unresolvedCount }} 条，相关操作不得表述为已执行。
             </div>
             <div v-if="!displayBackendExecutionReport.dataValidationPassed" class="execution-report-note tone-error">
-              必需数据工具缺失（{{ displayBackendExecutionReport.missingRequiredTools.join('、') }}），本轮分析不完整。
+              {{ validationMessage(displayBackendExecutionReport.missingRequiredTools, displayBackendExecutionReport.marketReason) }}
             </div>
           </section>
 
@@ -561,6 +564,7 @@
 </template>
 
 <script setup lang="ts">
+import {validationMessage} from '@/features/research/freshness'
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 
 import { useAnalysisRuns } from '@/composables/useAnalysisRuns'

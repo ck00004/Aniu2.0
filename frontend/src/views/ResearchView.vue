@@ -111,6 +111,21 @@
         </section>
         <small v-if="d.slot" class="rd-muted">定时计划 #{{d.slot.schedule_id}} · 原时段 {{d.slot.original_due?formatTime(d.slot.original_due):'未知'}} · 第 {{d.slot.retry+1}} 次尝试
           <span v-if="d.slot.prior_run"> · 上次运行 #{{d.slot.prior_run}}</span> · 截止 {{formatTime(d.slot.deadline)}}</small>
+        <section v-if="d.freshness" class="rd-surface">
+          <h3>决策证据时效</h3>
+          <p v-if="d.freshness.eligible!=null">决策时证据核验 · {{d.freshness.eligible ? "通过，发送前仍需复核" : "未通过，本轮只读"}} {{d.freshness.reason}}</p>
+          <p>有效期 {{d.freshness.max_age}} 秒 · 重新决策 {{d.freshness.renewals}} 次
+            <span v-if="d.freshness.remaining!=null"> · 最终可用时间 {{d.freshness.remaining}} 秒</span>
+          </p>
+          <div style="overflow:auto"><table>
+            <thead><tr><th>时间</th><th>阶段</th><th>资讯批次</th><th>行情采集</th><th>当时剩余时间</th></tr></thead>
+            <tbody><tr v-for="(e,i) in d.freshness.events" :key="i">
+              <td>{{formatTime(e.at)}}</td><td>{{evidenceLabel(e.stage)}}<span v-if="e.reason"> · {{evidenceLabel(e.reason)}}</span></td>
+              <td>{{e.preparation_id ?? '—'}} · {{evidenceLabel(e.state)}}</td>
+              <td>{{e.market_at ? formatTime(e.market_at) : '—'}}</td><td>{{remaining(e.seconds)}}</td>
+            </tr></tbody>
+          </table></div>
+        </section>
         <Metrics :usage="d.usage"/>
       </template>
       <Strategy v-else-if="tab==='study'" :record="d"/>
@@ -164,6 +179,7 @@ import type { Desk, RecordDetail } from '@/features/research/types'
 import EventFeed from '@/features/research/EventFeed.vue'
 import Settings from '@/features/research/Settings.vue'
 import Strategy from '@/features/research/Strategy.vue'
+import {evidenceLabel,remaining} from '@/features/research/freshness'
 import Metrics from '@/features/research/Metrics.vue'
 import ReplayLab from '@/features/research/ReplayLab.vue'
 import MarketBoard from '@/features/research/MarketBoard.vue'

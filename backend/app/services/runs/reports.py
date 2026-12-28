@@ -180,6 +180,7 @@ def build_execution_report_payload(
         "unresolved_count": unresolved_count,
         "unresolved_actions": unresolved_actions,
         "missing_required_tools": missing_tools,
+        "market_reason": decision.get("market_reason"),
         "data_validation_passed": data_validation_passed,
     }
 
@@ -308,6 +309,19 @@ def build_backend_execution_report(
         )
 
     missing_tools = decision.get("missing_required_tools")
+    reason = decision.get("market_reason")
+    if reason:
+        issues = {
+            "expired":"行情已采集，但已过期",
+            "invalid_time":"行情时间无法核验",
+            "phase":"任务已跨交易阶段",
+            "upstream":"行情上游没有可核验报价",
+            "non_trading":"非已知交易日，实时行情不可用",
+            "watch_changed":"自选清单已变化",
+            "incomplete":"行情覆盖不完整",
+        }
+        lines.append(f"- gotdx_overview · {issues.get(reason,'行情未通过核验')}，本轮分析不完整。")
+        missing_tools=[name for name in missing_tools or [] if name!="gotdx_overview"]
     if missing_tools:
         lines.append(
             f"- 数据完整性：必需工具缺失（{', '.join(missing_tools)}），"

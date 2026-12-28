@@ -305,6 +305,7 @@ export function getBackendExecutionReport(detail: RunDetail): BackendExecutionRe
     unresolvedActions,
     unresolvedCount: Number(payload.unresolved_count ?? 0),
     missingRequiredTools,
+    ...(payload.market_reason ? { marketReason: getStringValue(payload.market_reason) } : {}),
     dataValidationPassed: payload.data_validation_passed !== false,
   }
 }

@@ -74,6 +74,10 @@ class Budget:
         self.prompt_limit = None
         self.context = MainContext()
         self.retry_check = None
+        self.evidence_cycle = None
+        self.round_reason = "initial"
+        self.seen_calls = set()
+        self.repeat_counts = {}
         self.snapshot_validator = None
         self.market_validator = None
         self.lock = Lock()
@@ -140,6 +144,10 @@ class Budget:
                 if self.repetitions[key] > self.options.repeats:
                     self.stop = f"同参数调用过多，已中止 {name}"
             self.check()
+            key = (role.get(), name, json.dumps(args, ensure_ascii=False, sort_keys=True, default=str))
+            if key in self.seen_calls:
+                self.repeat_counts[name] = self.repeat_counts.get(name, 0) + 1
+            self.seen_calls.add(key)
             self.calls += 1
             actor = role.get()
             self.tools_by_role[actor] = self.tools_by_role.get(actor, 0) + 1
@@ -230,6 +238,9 @@ class Budget:
                     reserved=self.reserved,
                     remaining=self.options.tokens - self.cost - self.reserved,
                 )
+                trace["request_reason"] = self.round_reason
+                if self.evidence_cycle:
+                    trace["seconds_left"] = {k:round(v, 1) for k,v in self.evidence_cycle.window().items()}
                 self.context.rounds.append(trace)
                 if estimate > self.prompt_limit:
                     self.stop = (
@@ -318,6 +329,7 @@ class Budget:
                 )
                 if trace is not None:
                     trace.update(
+                        elapsed_ms=round((monotonic() - start) * 1000),
                         status="failed" if response is None else "done",
                         tokens=value,
                         estimated=used <= 0,
@@ -355,6 +367,7 @@ class Budget:
                 },
                 active=[name for name, n in self.active.items() if n],
                 tool_counts=dict(self.tools_by_role),
+                repeat_counts=dict(self.repeat_counts),
                 events=list(self.events),
                 stop=self.stop,
                 context_rounds=deepcopy(self.context.rounds),
