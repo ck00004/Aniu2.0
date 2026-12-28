@@ -197,6 +197,10 @@ def test_scope_order_status_and_stricter_limits():
 
 
 def test_custom_trade_collects_entire_watch_even_with_partial_quotes(monkeypatch):
+    # This case asserts the pre-open read set, regardless of the CI wall clock.
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = NOW.replace(hour=9, minute=10)
+    monkeypatch.setattr(team, "datetime", clock)
     settings = SimpleNamespace(run_type="trade", prompt_templates=GUIDANCE)
     obj = team.Team(1, settings, Mock(), None)
     cfg = SimpleNamespace(gotdx_url="http://test.invalid", mx_breadth=False)
@@ -216,3 +220,25 @@ def test_custom_trade_collects_entire_watch_even_with_partial_quotes(monkeypatch
     obj.read.assert_called_once_with(None, "mx_get_self_selects")
     assert obj.snapshot["watch"] == watch["codes"]
     assert "600001" in context
+
+def test_custom_trade_intraday_reads_positions_and_orders_for_partial_watch(monkeypatch):
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = NOW
+    monkeypatch.setattr(team, "datetime", clock)
+    obj = team.Team(1, SimpleNamespace(run_type="trade", prompt_templates=GUIDANCE), Mock(), None)
+    cfg = SimpleNamespace(gotdx_url="http://test.invalid", mx_breadth=False)
+    monkeypatch.setattr(team, "get_settings", lambda: cfg)
+    watch = {"total": 2, "codes": ["600000", "600001"]}
+    monkeypatch.setattr(obj, "read", Mock(side_effect=[watch, {"data": []}, {"data": []}]))
+    report = dict(total=2, quotes=[{"symbol": "600000"}], complete=False,
+                  missing=["600001"], auction_missing=[], issues=[])
+    monkeypatch.setattr(team.market_feed, "watch_report", Mock(return_value=report))
+    detail = Mock(return_value={"complete": False})
+    monkeypatch.setattr(team.market_feed, "detail_report", detail)
+    context = obj.collect(None, {})
+    assert [c.args[1] for c in obj.read.call_args_list] == [
+        "mx_get_self_selects", "mx_get_positions", "mx_get_orders"
+    ]
+    detail.assert_called_once_with(watch["codes"], NOW)
+    assert obj.snapshot["watch"] == watch["codes"] and "600001" in context
+    assert not obj.data["market_data_state"]["write_eligible_market"]

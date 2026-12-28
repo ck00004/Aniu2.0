@@ -9,8 +9,10 @@ from collections import defaultdict, deque
 from app.services.token_estimator import estimate_messages_tokens as count
 from app.services.token_estimator import estimate_text_tokens as tokens
 
+from . import news_search
+
 SCREEN = "mx_screen_stocks"
-NEWS = "mx_search_news"
+NEWS = news_search.NEWS
 CAP = {SCREEN: 12000, NEWS: 6000}
 ALERT = re.compile(
     r"风险|澄清|否认|更正|修订|反证|辟谣|下调|撤回|利空|亏损|处罚|减持|跌停|预警|correction|denies|risk|negative|revision",
@@ -36,6 +38,16 @@ NEWS_FIELDS = {
     "body": "content newsContent body text summary digest description snippet 正文 摘要 内容",
     "url": "url link newsUrl 链接",
     "id": "newsId id infoCode",
+    "date": "date",
+    "publishDate": "publishDate",
+    "code": "code",
+    "informationType": "informationType",
+    "authorityLevel": "authorityLevel",
+    "communityFlag": "communityFlag",
+    "rankScore": "rankScore",
+    "insName": "insName",
+    "jumpUrl": "jumpUrl",
+    "risk": "risk warning negative evidence counterEvidence 风险 反证",
 }
 
 
@@ -166,10 +178,20 @@ def _fields(record, news):
         for alias in names.split():
             k = by_name.get(alias.lower().replace("_", ""))
             if k is not None and record[k] not in ("", None):
+                if news:
+                    value = record[k]
+                    if isinstance(value, (dict, list)) or (
+                        isinstance(value, str) and not value.strip()
+                    ):
+                        continue
+                    if label in {"title", "body"} and not isinstance(value, str):
+                        continue
                 values[label] = _clip(record[k], 360 if label == "body" else 112)
                 used.add(k)
                 break
-    if dated and not news:
+    if news:
+        return values
+    if dated:
         dates = sorted({day for _, day in dated})
         if len(dates) == 1 and "date" not in values:
             values["date"] = dates[0]
@@ -199,7 +221,9 @@ def _fields(record, news):
 class Evidence:
     """One immutable raw response. Views can be shrunk again on a later turn."""
 
-    def __init__(self, name, raw):
+    def __init__(self, name, raw, reason=None):
+        self.status = None
+        self.news_n = None
         self.name = name
         self.raw = tokens(raw)
         self.rows = []
@@ -213,9 +237,38 @@ class Evidence:
         if name not in CAP:
             return
         obj = json.loads(raw)
-        if not obj.get("ok") or obj.get("error"):
+        news = name == NEWS
+        if news:
+            failure = reason or news_search.business_error(obj.get("result"))
+            if not obj.get("ok") or obj.get("error"):
+                failure = failure or news_search.error_status(obj.get("error"))
+            rows, self.meta = (
+                news_search.extract(obj.get("result")) if not failure else (None, {})
+            )
+            if rows is None:
+                self.unrecognized = not failure
+                self.status = failure or "SCHEMA_UNKNOWN"
+                self.default = dump(
+                    dict(
+                        ok=False,
+                        tool_name=name,
+                        status=self.status,
+                        error=news_search.MESSAGES[self.status],
+                        partial=True,
+                        received=None,
+                        valid=0,
+                        invalid=0,
+                        duplicates=0,
+                        shown=0,
+                        omitted=0,
+                        rows=[],
+                    )
+                )
+                return
+        elif not obj.get("ok") or obj.get("error"):
             return
-        rows, self.meta = _extract(obj.get("result"))
+        else:
+            rows, self.meta = _extract(obj.get("result"))
         if rows is None:
             self.unrecognized = True
             self.default = dump(
@@ -232,10 +285,14 @@ class Evidence:
         seen = set()
         groups = defaultdict(deque)
         flagged = defaultdict(deque)
-        news = name == NEWS
         for i, r in enumerate(rows, 1):
             r = _decode(r)
-            if isinstance(r, str) and news:
+            if (
+                isinstance(r, str)
+                and news
+                and not self.meta.get("path")
+                and not r.lstrip().startswith(("{", "["))
+            ):
                 r = {"content": r}
             if not isinstance(r, dict) or not r:
                 self.invalid += 1
@@ -248,8 +305,7 @@ class Evidence:
             seen.add(identity)
             values = _fields(r, news)
             if not values or not (
-                values.keys()
-                & ({"title", "body", "revision"} if news else {"code", "name"})
+                values.keys() & ({"title", "body"} if news else {"code", "name"})
             ):
                 self.invalid += 1
                 continue
@@ -286,9 +342,15 @@ class Evidence:
                     self.rows.append(item)
                 if not bucket:
                     del groups[group]
+        if news:
+            self.status = (
+                "SUCCESS"
+                if self.rows
+                else ("PROJECTION_EMPTY" if rows else "NO_RESULTS")
+            )
         self.default = self.render(CAP[name])
 
-    def render(self, room):
+    def render(self, room, *, minimum=False):
         if not self.known:
             return self.default
         keys = (
@@ -299,12 +361,22 @@ class Evidence:
 
         def output(n):
             selected = sorted(self.rows[:n], key=lambda item: item["#"])
+            n = len(selected)
+            info = {}
+            if self.name == NEWS:
+                status = "BUDGET_LIMITED" if not n and self.rows else self.status
+                info["status"] = status
+                if status != "SUCCESS":
+                    info["error"] = news_search.MESSAGES[status]
             missing = {k: sum(k not in row for row in selected) for k in keys}
             return dump(
                 dict(
                     ok=bool(selected),
                     tool_name=self.name,
-                    note="原序号#可回查。按来源或板块取样，优先保留风险线索。@或+保留原字段，单位以源为准。…为截断，缺项未知，勿视为全量或排名。可细化条件补查。",
+                    **info,
+                    valid=len(self.rows),
+                    note=info.get("error")
+                    or "原序号#可回查。按来源或板块取样，优先保留风险线索。@或+保留原字段，单位以源为准。…为截断，缺项未知，勿视为全量或排名。可细化条件补查。",
                     metadata=self.meta,
                     received=self.received,
                     duplicates=self.duplicates,
@@ -319,6 +391,8 @@ class Evidence:
             )
 
         # Estimate a prefix cheaply then verify the exact serialized envelope.
+        if minimum or not self.rows:
+            return output(1 if self.rows else 0)
         n = 0
         left = room - tokens(output(0)) - 8
         for row in self.rows:
@@ -326,8 +400,9 @@ class Evidence:
             if left < 0:
                 break
             n += 1
-        text = output(max(1, n))
-        while n > 1 and tokens(text) > room:
+        n = max(1, n)
+        text = output(n)
+        while n and tokens(text) > room:
             n -= 1
             text = output(n)
         return text
@@ -335,6 +410,7 @@ class Evidence:
 
 class MainContext:
     def __init__(self):
+        self.searches = news_search.SearchLedger()
         self.audit = []
         self.views = {}
         self.history = set()
@@ -342,11 +418,17 @@ class MainContext:
         self.recovered = False
         self.write_started = False
 
-    def register(self, call, raw):
+    def register(self, call, raw, stats=None):
         self.audit.append(call)
         name = call["name"]
-        view = Evidence(name, raw)
-        if view.unrecognized or (view.known and not view.rows):
+        view = Evidence(name, raw, (stats or {}).get("reason"))
+        if name == NEWS:
+            view.news_n = self.searches.record(call, view, stats or {})
+        if (
+            (name == NEWS and view.status != "SUCCESS")
+            or view.unrecognized
+            or (view.known and not view.rows)
+        ):
             call["projection_empty"] = True
         self.views[(call["id"], view.default)] = view
         return view.default
@@ -384,7 +466,7 @@ class MainContext:
                 msgs[i]["content"] = ""
             remaining = room - count(msgs) - len(eligible)
             # Account for the minimum of *every* tool before distributing slack.
-            minima = {i: v.render(0) for i, v in eligible.items()}
+            minima = {i: v.render(0, minimum=True) for i, v in eligible.items()}
             slack = remaining - sum(tokens(t) for t in minima.values())
             order = sorted(
                 eligible, key=lambda i: tokens(eligible[i].default) - tokens(minima[i])
@@ -394,6 +476,9 @@ class MainContext:
                 share = max(0, slack // (len(order) - j))
                 cap = tokens(minima[i]) + share
                 text = view.default if tokens(view.default) <= cap else view.render(cap)
+                if view.rows and not json.loads(text)["shown"]:
+                    # Preserve one row or let the hard budget block sending.
+                    text = minima[i]
                 slack -= tokens(text) - tokens(minima[i])
                 msgs[i]["content"] = text
                 self.views[(msgs[i].get("tool_call_id"), text)] = view
@@ -410,6 +495,8 @@ class MainContext:
                     tool=v.name if v else "unknown",
                     call_id=str(m.get("tool_call_id") or "")[:128],
                 )
+                if v and v.news_n:
+                    entry.update(news_n=v.news_n, news_status=v.status)
                 if v and v.known:
                     obj = json.loads(m["content"])
                     entry.update(

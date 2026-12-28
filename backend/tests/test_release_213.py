@@ -5,7 +5,7 @@ from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from app.db.database import session_scope
 from app.db.models import MemoryActivity, MemoryItem, ResearchRecord, StrategyRun
@@ -24,7 +24,20 @@ NOW = BASE + timedelta(days=5)
 def clock(monkeypatch):
     module = import_module("app.services.memory_service")
     monkeypatch.setattr(module, "_now_utc", lambda: NOW)
-    return module
+    # SQLite CURRENT_TIMESTAMP otherwise creates rows after this test's simulated
+    # review date. Preserve explicitly dated fixtures and the production policy.
+    def date_new_memory(mapper, connection, item):
+        stamp = module._now_utc()
+        if item.created_at is None:
+            item.created_at = stamp
+        if item.updated_at is None:
+            item.updated_at = stamp
+
+    event.listen(MemoryItem, "before_insert", date_new_memory)
+    try:
+        yield module
+    finally:
+        event.remove(MemoryItem, "before_insert", date_new_memory)
 
 
 def add(content, *, stamp=BASE, **kw):
@@ -52,7 +65,7 @@ def get(api, mid):
 
 
 def test_release_and_observation_boundary(api, clock):
-    assert api.get("/health").json()["version"] == "2.1.5"
+    assert api.get("/health").json()["version"] == "2.1.6"
     mid = add("盘面分歧", stamp=BASE + timedelta(hours=9, minutes=59))
     clock._now_utc = lambda: BASE + timedelta(hours=9, minutes=59, seconds=59)
     assert not read("盘面")

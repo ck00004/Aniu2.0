@@ -1,4 +1,5 @@
 <template>
+  <MxNews :usage="usage"/>
   <section v-if="usage.context_rounds?.length" class="rd-surface context-report">
     <div class="rd-row">
       <h2>主模型逐轮上下文</h2>
@@ -57,6 +58,7 @@
 import {contextSummary,roundStatus} from './contextUsage'
 import {computed} from 'vue'
 import NewsUsage from './NewsUsage.vue'
+import MxNews from './MxNews.vue'
 import type {Usage} from './types'
 import {label} from './display'
 const eventNames:Record<string,string>={tool:'调用工具',start:'请求',done:'完成',failed:'失败'}

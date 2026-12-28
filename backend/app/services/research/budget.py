@@ -358,6 +358,8 @@ class Budget:
                 events=list(self.events),
                 stop=self.stop,
                 context_rounds=deepcopy(self.context.rounds),
+                mx_news_verified=self.context.searches.required_verified,
+                mx_news=self.context.searches.report(self.context.rounds),
             )
 
 

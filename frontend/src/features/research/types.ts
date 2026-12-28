@@ -38,7 +38,15 @@ export interface ContextRound {
     shown?:number, received?:number, omitted?:number, invalid?:number, duplicates?:number
   }[]
 }
+export interface MxNewsCall {
+  n:number, mode:'call'|'blocked'|'replay', status:string, sent:boolean|null,
+  http:number|null, business:boolean|null, received:number|null,
+  valid:number, invalid:number, duplicates:number, shown:number, omitted:number,
+  saved:number, delivered:boolean
+}
 export interface Usage {
+  mx_news?: MxNewsCall[] | null
+  mx_news_verified?: boolean | null
   context_rounds?: ContextRound[]
   preparation_seconds?: number
   preparation_stage?: 'warm' | 'slot'

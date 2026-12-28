@@ -1262,22 +1262,16 @@ class LLMService:
                         "mx_get_positions","mx_get_balance","mx_get_orders","mx_get_self_selects",
                     }:
                         budget.context.write_started=True
-                tool_result = _invoke_tool_executor(
-                    tool_executor,
-                    tool_name,
-                    arguments,
-                    tool_call.get("id"),
-                )
-                _emit(
-                    "tool_call",
-                    phase="llm",
-                    tool_name=tool_name,
-                    tool_call_id=tool_call.get("id"),
-                    arguments=arguments,
-                    status="done",
-                    ok=bool(tool_result.get("ok")),
-                    summary=tool_result.get("summary"),
-                )
+                def execute_once():
+                    return _invoke_tool_executor(
+                        tool_executor, tool_name, arguments, tool_call.get("id")
+                    )
+
+                news_stats = None
+                if budget and budget.main_active() and tool_name == "mx_search_news":
+                    tool_result, news_stats = budget.context.searches.invoke(arguments, execute_once)
+                else:
+                    tool_result = execute_once()
                 tool_history.append(
                     {
                         "id": tool_call.get("id"),
@@ -1288,7 +1282,18 @@ class LLMService:
                 )
                 tool_text = _safe_json_dumps(_slim_tool_result(tool_result))
                 if budget and budget.main_active():
-                    tool_text=budget.context.register(tool_history[-1],tool_text)
+                    tool_text = budget.context.register(tool_history[-1], tool_text, news_stats)
+                news_status = tool_history[-1].get("news_status")
+                _emit(
+                    "tool_call",
+                    phase="llm",
+                    tool_name=tool_name,
+                    tool_call_id=tool_call.get("id"),
+                    arguments=arguments,
+                    status="done",
+                    ok=bool(tool_result.get("ok")) and news_status in (None, "SUCCESS"),
+                    summary=news_status or tool_result.get("summary"),
+                )
                 messages.append(
                     {
                         "role": "tool",

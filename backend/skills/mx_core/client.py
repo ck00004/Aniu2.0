@@ -102,6 +102,14 @@ class MXClient:
 
         from app.services.mx_usage import before_read
 
+        news = endpoint == "/api/claw/news-search"
+        stats = None
+        if news:
+            from app.services.runs.news_search import business_error, probe
+
+            stats = probe.get()
+            if stats is not None:
+                stats["sent"] = False
         before_read(endpoint)
         with instrument_invocation(endpoint, payload) as invocation:
             # The logging context can itself block. Check again at the HTTP boundary.
@@ -111,7 +119,18 @@ class MXClient:
                 from app.services.research.budget import scope
                 if scope.get() is not None or dispatch_cancel.get() is not None:
                     options["timeout"] = dispatch_timeout(trading=endpoint != "/api/claw/self-select/manage")
-            response = self._client.post(url, json=payload, **options)
+            if stats is not None:
+                stats["sent"] = True
+            try:
+                response = self._client.post(url, json=payload, **options)
+            except httpx.RequestError:
+                if stats is not None:
+                    stats["reason"] = "NETWORK_ERROR"
+                raise
+            if news:
+                invocation.observe(status_code=response.status_code, response_size=len(response.content))
+                if stats is not None:
+                    stats.update(http=response.status_code, business=False)
             try:
                 response.raise_for_status()
             except httpx.HTTPStatusError as exc:
@@ -148,6 +167,14 @@ class MXClient:
             )
             try:
                 self._raise_on_business_error(data)
+                if news:
+                    failure = business_error(data)
+                    if failure == "QUOTA_EXCEEDED":
+                        raise MXBusinessRejected("妙想接口业务错误 status=113: 资讯搜索额度已用尽")
+                    if failure:
+                        raise MXBusinessRejected("妙想新闻接口返回业务错误")
+                    if stats is not None:
+                        stats["business"] = True
             except RuntimeError as exc:
                 invocation.observe(
                     status_code=response.status_code,

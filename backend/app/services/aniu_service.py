@@ -1814,6 +1814,10 @@ class AniuService:
                     tool_executor=_planning_tool_executor,
                 )
 
+                if getattr(settings, "run_type", "analysis") == "analysis":
+                    team.budget.context.searches.required_verified = (
+                        "mx_search_news" not in missing_required_tools("analysis", decision)
+                    )
                 decision = revisions.current_revision(decision)
                 team.validate(decision)
                 team.recheck_watch(client, decision)
@@ -2310,6 +2314,8 @@ class AniuService:
                         external_attempt |= bool(getattr(locals().get("outcome"), "executed", []))
                         external_attempt |= bool(getattr(run, "executed_actions", None))
                         deterministic = isinstance(exc, ContextBudgetExceeded) or getattr(exc, "error_code", None) == "context_overflow"
+                        if team and team.budget.context.searches.deterministic:
+                            deterministic = True
                         if (not deterministic and automation_phase != "execution"
                                 and not external_attempt and deadline is not None and retry_at < deadline
                                 and retry_count < SCHEDULE_MAX_RETRIES):
@@ -3571,7 +3577,10 @@ class AniuService:
             if isinstance(runtime_trace, dict)
             else None
         )
-        if isinstance(messages, list) and messages:
+        budget = scope.get()
+        known_news_failure = (missing == {"mx_search_news"} and budget
+                              and budget.context.searches.deterministic)
+        if isinstance(messages, list) and messages and not known_news_failure:
             _emit(
                 "stage",
                 stage="llm",
