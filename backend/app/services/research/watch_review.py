@@ -229,7 +229,7 @@ def review_targets(team, decision, plans, refs):
     return errors
 
 
-def planning_tools(tools):
+def planning_tools(tools, cycle=None, calls=()):
     """Require planning fields on collaborative or live analysis requests. Keep global schemas immutable."""
     output = []
     for tool in tools:
@@ -238,10 +238,22 @@ def planning_tools(tools):
         if spec.get("name") == "mx_manage_self_select" and all(
             k in params.get("properties", {}) for k in FIELDS
         ):
+            from .watch_evidence import planning_hint
+
+            properties = dict(params["properties"])
+            hint = planning_hint(cycle, calls)
+            if hint:
+                evidence = properties["evidence"]
+                properties["evidence"] = dict(
+                    evidence, description=evidence.get("description", "") + hint
+                )
             tool = dict(
                 tool,
                 function=dict(
-                    spec, parameters=dict(params, required=["query", *FIELDS])
+                    spec,
+                    parameters=dict(
+                        params, properties=properties, required=["query", *FIELDS]
+                    ),
                 ),
             )
         output.append(tool)

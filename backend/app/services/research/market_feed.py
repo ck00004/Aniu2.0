@@ -484,6 +484,91 @@ def research_day(now, phase):
     return None
 
 
+def _minute_error_code(exc):
+    # Use an allowlist. Do not store raw exceptions, URLs or credentials.
+    codes = {message: key for key, message in GATEWAY_FAILURES.items()}
+    codes.update(
+        {
+            "网关认证失败": "authentication",
+            "未配置有效的 ANIU_GOTDX_URL": "configuration",
+            "网关不可达或响应超时": "transport",
+            "网关时间过期或时钟不同步": "gateway_time",
+            "分钟行情时钟来源异常": "clock",
+            "分钟行情快照时间异常": "clock",
+            "代码、周期、复权或单位不符": "identity",
+            "分钟行情时间、价格、成交量或收盘标记异常": "invalid_bar",
+            "分钟行情成交额异常": "invalid_amount",
+            "无效代码": "invalid_code",
+        }
+    )
+    if isinstance(exc, FeedError) and "无有效分钟数据" in str(exc):
+        return "no_valid_bars"
+    return codes.get(str(exc), "malformed")
+
+
+def _research_close(client, code, day, end, due):
+    try:
+        if not VALID.fullmatch(code):
+            raise FeedError("无效代码")
+        stats = load_minutes(client, [code], day, day, audit=True)["minute_stats"][code]
+        cov = stats["coverage"].get(day.isoformat(), {})
+        latest = stats["latest"]
+        labels = stats.get("session_labels") or []
+        absent = sorted(due.difference(labels)) if "session_labels" in stats else []
+        extra = sorted(set(labels) - due)
+        if stats.get("forming"):
+            error = cause = "forming"
+        elif stats.get("quarantined"):
+            error = cause = "quarantined"
+        elif (
+            cov.get("closed") != len(due) or cov.get("missing") != 0 or absent or extra
+        ):
+            error = "coverage"
+            cause = (
+                "calendar"
+                if not cov
+                else "unexpected_labels"
+                if extra
+                else "missing_labels"
+            )
+        elif (
+            # Legacy summary-only readers supply verified counts without a row
+            # flag. Normalized live rows must always carry an explicit True.
+            latest.get("is_closed", "session_labels" not in stats) is not True
+            or latest.get("time") != f"{day.isoformat()} {end}"
+            or not _valid_price(latest.get("price"))
+        ):
+            error = cause = "close"
+        else:
+            return dict(
+                symbol=code,
+                close=latest["price"],
+                time=latest["time"],
+                closed_minutes=len(due),
+            ), None
+        return None, dict(
+            symbol=code,
+            error=error,
+            cause=cause,
+            path=stats.get("minute_path"),
+            as_of=stats.get("as_of"),
+            received=stats.get("received"),
+            closed=len(due) - len(absent) if labels else cov.get("closed",0),
+            first=labels[0] if labels else None,
+            last=labels[-1] if labels else None,
+            expected=len(due),
+            missing_count=len(absent) if labels else cov.get("missing",len(due)),
+            missing=absent[:8],
+            extra=extra[:8],
+            forming=stats.get("forming", 0),
+            quarantined=stats.get("quarantined", 0),
+        )
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
+        return None, dict(
+            symbol=code, error="request_or_format", cause=_minute_error_code(exc)
+        )
+
+
 def historical_close_context(codes, now, limit=90, *, phase=None):
     """Only closed, explicitly dated research bars. Never promote them to overview."""
     from .budget import scope
@@ -511,55 +596,53 @@ def historical_close_context(codes, now, limit=90, *, phase=None):
         return out
     started = monotonic()
     budget = scope.get()
+    due = {hm for hm in MINUTE_ENDS if hm <= end[:5]}
+    diagnostics = out["diagnostics"] = []
+    retry = []
+
+    def has_time():
+        return monotonic() - started < 40 and (not budget or budget.remaining() > 22)
+
     try:
         with gateway() as client:
             for code in selected[:limit]:
-                if monotonic() - started >= 40 or (budget and budget.remaining() <= 22):
+                if not has_time():
                     break
                 out["not_requested"].pop(0)
-                try:
-                    if not VALID.fullmatch(code):
-                        raise FeedError("无效代码")
-                    stats = load_minutes(client, [code], day, day, audit=True)[
-                        "minute_stats"
-                    ][code]
-                    cov = stats["coverage"].get(day.isoformat(), {})
-                    latest = stats["latest"]
-                    if (
-                        cov.get("closed") != expected
-                        or cov.get("missing") != 0
-                        or stats.get("forming")
-                        or stats.get("quarantined")
-                        or latest.get("is_closed") is False
-                        or latest.get("time") != f"{day.isoformat()} {end}"
-                        or not _valid_price(latest.get("price"))
-                    ):
-                        if stats.get("forming"):
-                            error = "forming"
-                        elif stats.get("quarantined"):
-                            error = "quarantined"
-                        elif cov.get("closed") != expected or cov.get("missing"):
-                            error = "coverage"
-                        else:
-                            error = "close"
-                        out["failures"][error] = out["failures"].get(error, 0) + 1
-                        out["missing"].append(code)
-                        continue
-                    out["quotes"].append(
-                        dict(
-                            symbol=code,
-                            close=latest["price"],
-                            time=latest["time"],
-                            closed_minutes=expected,
-                        )
-                    )
-                except (ValueError, TypeError, KeyError, IndexError, OverflowError):
-                    out["failures"]["request_or_format"] = (
-                        out["failures"].get("request_or_format", 0) + 1
-                    )
-                    out["missing"].append(code)
-    except FeedError:
+                quote, detail = _research_close(client, code, day, end, due)
+                if quote:
+                    out["quotes"].append(quote)
+                    continue
+                diagnostics.append(detail)
+                # Give the whole watchlist a first attempt before rechecking
+                # transient misses. Never patch together prices from two snapshots.
+                if detail["cause"] in {
+                    "upstream_timeout",
+                    "no_bars",
+                    "no_bars_both",
+                    "upstream_unavailable",
+                    "transport",
+                    "missing_labels",
+                }:
+                    retry.append(detail)
+            for detail in retry[:3]:
+                if not has_time():
+                    break
+                quote, second = _research_close(client, detail["symbol"], day, end, due)
+                detail["retry"] = second["cause"] if second else "recovered"
+                if quote:
+                    out["quotes"].append(quote)
+    except FeedError as exc:
         out["unavailable"] = True
+        out["gateway_issue"] = _minute_error_code(exc)
+    for detail in diagnostics:
+        if detail.get("retry") == "recovered":
+            continue
+        error = detail["error"]
+        out["failures"][error] = out["failures"].get(error, 0) + 1
+        out["missing"].append(detail["symbol"])
+    positions = {code: i for i, code in enumerate(selected)}
+    out["quotes"].sort(key=lambda q: positions[q["symbol"]])
     out["complete"] = len(out["quotes"]) == len(selected)
     return out
 
@@ -836,6 +919,9 @@ def load_minutes(client, codes, start, end, *, audit=False):
         }
         if audit:
             stats[code]["minute_path"] = _minute_path(doc)
+            if start==end:
+                labels={bar["time"][11:16] for bar in closed}
+                stats[code]["session_labels"]=sorted(labels)
             stats[code]["latest"] = bars[-1]
             stats[code]["last_closed"] = closed[-1]["time"] if closed else None
             stats[code]["forming_times"] = [bar["time"] for bar in forming]

@@ -12,6 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.db.database import session_scope
 from app.db.models import NewsEvent
 from app.services.mx_skill_service import mx_skill_service
+from app.services.runs.memory_reads import classify
 from app.services.runs.tool_context import _extract, _fields
 
 from . import market_feed
@@ -70,7 +71,7 @@ def parse(plan):
 
 
 class Index:
-    def __init__(self, cycle, decision):
+    def __init__(self, cycle, decision, *, planning=False):
         self.cycle = cycle
         self.snap = snap = cycle.team.snapshot
         self.reads = []
@@ -80,12 +81,21 @@ class Index:
         self.events = {}
         calls = decision["tool_calls"]
         now = cycle.clock()
-        self.tools = tool_evidence(decision, limit=None)
+        self.tools = tool_evidence(decision, limit=None, samples=not planning)
         for row in self.tools:
             ref = row["id"]
             call = calls[int(ref[1:]) - 1]
             name = row["tool"]
             data = call["result"].get("result")
+            memory = {}
+            if name == "memory_read":
+                status, count = classify(call["result"])
+                memory = dict(
+                    memory_status=status,
+                    matched=count,
+                    reused=bool((call.get("memory_read") or {}).get("reused")),
+                )
+                data = status == "matched"
             stamp = call.get("read_at")
             ok = bool(
                 row["ok"]
@@ -115,10 +125,11 @@ class Index:
                     self.rows[code][ref] = fields
                     if fields.get("name"):
                         self.names[code].add(normalized(fields["name"]))
-            self.index[ref] = {"tool": name, "ok": ok, "read_at": stamp}
-        snap["tool_index"] = self.index
-        for row in snap["tools"]:
-            row["ok"] = self.index[row["id"]]["ok"]
+            self.index[ref] = {"tool": name, "ok": ok, "read_at": stamp, **memory}
+        if not planning:
+            snap["tool_index"] = self.index
+            for row in snap["tools"]:
+                row["ok"] = self.index[row["id"]]["ok"]
         for source in snap.get("feeds", []):
             if source.get("used") and not source.get("incomplete"):
                 for item in source.get("events", []):
@@ -135,6 +146,58 @@ class Index:
             x["symbol"] for x in (snap.get("overview") or {}).get("quotes", [])
         }
         self.minutes = set((snap.get("intraday_minutes") or {}).get("by_symbol", {}))
+
+    def pool_background(self, code):
+        # The pool can describe its own breadth even when an ADD candidate
+        # was never requested. Do not hide a missing quote for a requested name.
+        report = self.snap.get("overview") or {}
+        return bool(
+            self.quotes
+            and self.current is not None
+            and code not in self.current
+            and code not in self.quotes
+            and code not in (self.snap.get("watch") or [])
+            and code not in (report.get("missing") or [])
+            and self.quotes.intersection(self.snap.get("watch") or self.current)
+        )
+
+    def roles(self, code, refs):
+        allowed = self.allowed(code)
+        roles = defaultdict(list)
+        for ref in dict.fromkeys(refs):
+            if ref not in allowed:
+                role = "invalid"
+            elif ref == "overview":
+                role = "direct" if code in self.quotes else "pool"
+            elif ref in ("historical_close", "intraday_minutes") or self.tool_ref(
+                ref, code
+            ) in self.rows.get(code, {}):
+                role = "direct"
+            elif ref == "watch_targets":
+                role = (
+                    "direct"
+                    if self.rows.get(code)
+                    or code in self.quotes
+                    or code in self.history
+                    else "membership"
+                )
+            elif (
+                ref == "watch"
+                or self.index.get(self.tool_ref(ref, code), {}).get("tool")
+                == "mx_get_self_selects"
+            ):
+                role = "membership"
+            elif (
+                ref in NEWS
+                or ref in self.events
+                or self.index.get(self.tool_ref(ref, code), {}).get("tool")
+                == "mx_search_news"
+            ):
+                role = "market"
+            else:
+                role = "context"
+            roles[role].append(ref)
+        return dict(roles)
 
     def tool_ref(self, ref, code):
         if ref in self.index:
@@ -160,7 +223,7 @@ class Index:
             ):
                 continue
             result.update((key, item["tool"]))
-        if code in self.quotes:
+        if code in self.quotes or self.pool_background(code):
             result.add("overview")
         if code in self.history:
             result.add("historical_close")
@@ -301,6 +364,8 @@ class Index:
         ]
         for row in tools:
             row["read_at"] = self.index[row["id"]]["read_at"]
+            if row["tool"] in MARKET:
+                row["sample"] = observed[row["id"]]
         data = {
             k: v
             for k, v in self.snap.items()
@@ -325,13 +390,26 @@ class Index:
                         q for q in frame.get("quotes", []) if q["symbol"] == code
                     ],
                 }
+        data["evidence_roles"] = self.roles(code, refs)
+        if data.get("overview"):
+            data["overview"].update(
+                scope="target"
+                if code in self.quotes
+                else "pool_background"
+                if self.pool_background(code)
+                else "unavailable",
+                pool_quotes=len(self.quotes),
+                target_quote=code in self.quotes,
+            )
         if data.get("intraday_minutes"):
             data["intraday_minutes"] = (
                 data["intraday_minutes"].get("by_symbol") or {}
             ).get(code)
 
         data["watch_review_refs"] = sorted(
-            k for k in self.allowed(code) if k not in self.index or k in ids
+            k
+            for k in self.allowed(code)
+            if (not self.tool_ref(k, code) or self.tool_ref(k, code) in ids)
         )
         # Review sees only actually validated handles. The uncapped ID index
         # remains in the audit record, not in each model input.
@@ -348,3 +426,59 @@ class Index:
             "quoted": code in self.quotes,
         }
         return data
+
+
+def planning_hint(cycle, calls):
+    """Describe actual generation-local handles without exposing read contents."""
+    team = getattr(cycle, "team", None)
+    if (
+        not getattr(team, "watch_started", None)
+        or getattr(cycle.settings, "run_type", None) != "analysis"
+    ):
+        return ""
+    index = Index(cycle, {"tool_calls": calls}, planning=True)
+    usable = []
+    now = cycle.clock()
+    overview = index.snap.get("overview") or {}
+    if index.quotes and 0 <= age(overview.get("as_of"), now) < cycle.ttl:
+        usable.append("overview=仅限已报价标的，池外新增仅作自选池背景")
+    if index.history:
+        usable.append("historical_close=有完整收盘记录的标的")
+    if index.minutes and 0 <= age(overview.get("as_of"), now) < cycle.ttl:
+        usable.append("intraday_minutes=有分钟记录的标的")
+    if index.current is not None:
+        usable.append("watch=自选成员关系")
+    if index.rows or index.history or index.quotes:
+        usable.append("watch_targets=已核实目标记录")
+    market_ids = {key for rows in index.rows.values() for key in rows}
+    for ref, entry in index.index.items():
+        name = entry["tool"]
+        if not entry["ok"] or (name in MARKET and ref not in market_ids):
+            continue
+        if name == "mx_get_self_selects" and (
+            index.current is None or ref != index.reads[-1][0]
+        ):
+            continue
+        if name in MARKET | {"mx_search_news", "memory_read", "mx_get_self_selects"}:
+            usable.append(
+                ref
+                + "="
+                + name
+                + (
+                    "（仅匹配行）"
+                    if name in MARKET
+                    else "（背景）"
+                    if name != "mx_get_self_selects"
+                    else "（成员关系）"
+                )
+            )
+    if 0 <= age((cycle.meta or {}).get("background_cutoff"), now) < cycle.ttl:
+        usable.extend(
+            ref + "=事件"
+            for ref, (_, event) in list(index.events.items())[-6:]
+            if event.get("kind") not in INVALID and event.get("stage") not in INVALID
+        )
+    return (
+        " 新增须引用对应代码的直接记录，市场、池背景和成员关系不能替代。当前可引用示例："
+        + ("、".join(usable[:5] + usable[5:][-14:]) or "暂无")
+    )

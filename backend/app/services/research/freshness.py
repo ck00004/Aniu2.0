@@ -612,6 +612,7 @@ class EvidenceCycle:
             self.team.data.pop(name, None)
         self.budget.market_validator = self.budget.snapshot_validator = None
         self.budget.context.views.clear()
+        self.budget.context.memory_reads.cache.clear()
         self.budget.context.searches.required_verified = False
         self.team.emit(
             "stage",

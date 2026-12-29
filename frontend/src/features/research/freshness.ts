@@ -52,6 +52,11 @@ const phases: Record<string,string> = {
   closed:'盘后', non_trading:'非交易日', unknown:'日历未确认',
 }
 const diagnostics: Record<string,string> = {
+  missing_labels:'分钟标签缺失', unexpected_labels:'分钟标签异常', calendar:'交易日无法确认', recovered:'已恢复',
+  invalid_bar:'分钟价格、量、时间或标记异常', invalid_amount:'成交额异常',identity:'代码、周期、复权或单位不符',
+  configuration:'网关未配置', authentication:'网关认证失败', gateway_time:'网关时钟异常', transport:'连接失败或超时',
+  no_bars:'无分钟线', no_bars_both:'两路均无分钟线', no_valid_bars:'无有效分钟线', upstream_timeout:'上游超时',
+  upstream_connect_failed:'上游连接失败', upstream_unavailable:'上游不可用', invalid_data:'上游数据异常', truncated:'上游截断',
   coverage:'分钟覆盖不足', forming:'含未收盘分钟', quarantined:'异常分钟已隔离', close:'收盘价无效', request_or_format:'请求或格式异常',
   overview:'自选行情', indices:'指数', match:'日期一致', mismatch:'日期不符', invalid:'日期无效', missing:'缺失',
   date:'日期未通过', invalid_code:'无效代码', prev_close:'昨收无效', clock:'时间异常', price:'价格异常',
@@ -61,3 +66,64 @@ const diagnostics: Record<string,string> = {
 export const analysisLabel = (key:string) => analysis[key] ?? '分析状态待确认'
 export const sessionLabel = (key?:string|null) => phases[key ?? ''] ?? '时段未确认'
 export const diagnosticLabel = (key:string) => diagnostics[key] ?? key
+
+const roles: Record<string,string> = {
+  direct:'目标证据', membership:'成员关系', pool:'自选池背景', market:'市场背景', context:'其他背景',
+}
+const corrections: Record<string,string> = {
+  classified:'概览仅作池背景，未引用目标报价', repaired:'已修正引用并重新核验',
+  rejected:'修复未通过', ineligible:'未执行修复',
+}
+const refs = (s: unknown) => Array.isArray(s)
+  ? s.filter(v=>typeof v==='string' && /^[a-zA-Z0-9_.:-]{1,48}$/.test(v)).slice(0,20).join('、') : ''
+
+export function watchAudit(item: {
+  resolved_refs?:unknown, evidence_roles?:unknown, correction?:unknown, invalid_refs?:unknown, original_invalid_refs?:unknown, verdict?:unknown
+}) {
+  const lines:string[]=[]
+  const roleMap = item.evidence_roles
+  if (roleMap && typeof roleMap==='object') {
+    for(const [key,label] of Object.entries(roles)){
+      const ids=refs((roleMap as Record<string,unknown>)[key])
+      if(ids) {
+        const bindings=item.resolved_refs as Record<string,unknown> | undefined
+        const values=ids.split('、').map(id=>{
+          const raw=bindings?.[id]
+          return typeof raw==='string' && /^T[0-9]+$/.test(raw) ? id+' ('+raw+')' : id
+        })
+        lines.push(label+' '+values.join('、'))
+      }
+    }
+  }
+  const before=refs(item.original_invalid_refs), after=refs(item.invalid_refs)
+  if(before && before!==after) lines.push('原无效引用 '+before)
+  if(after) lines.push('无效引用 '+after)
+  if(typeof item.correction==='string' && Object.prototype.hasOwnProperty.call(corrections,item.correction)) lines.push(corrections[item.correction])
+  if(typeof item.verdict==='string' && ['PASS','BLOCK','RECHECK'].includes(item.verdict)) lines.push('复核 '+item.verdict)
+  else if(item.correction) lines.push('无有效复核结论')
+  return lines.join(' · ')
+}
+
+export function memorySummary(reads:{status:string,reused?:boolean}[]){
+  const labels:Record<string,string>={matched:'命中',no_match:'未匹配',empty:'空结果或格式异常',failed:'调用失败'}
+  return Object.entries(labels).map(([k,v])=>v+' '+reads.filter(r=>r.status===k).length)
+    .concat('其中复用 '+reads.filter(r=>r.reused).length+' 次').join(' · ')
+}
+
+export interface MinuteDiagnostic {
+  symbol:string, cause:string, path?:string, received?:number, closed?:number, expected?:number,
+  missing?:string[], extra?:string[], first?:string, last?:string, retry?:string, as_of?:string
+}
+
+export function minuteSummary(v: MinuteDiagnostic){
+  const parts=[v.symbol, diagnosticLabel(v.cause)]
+  if(v.path) parts.push(v.path)
+  if(v.received!=null) parts.push('收到 '+v.received+' 根')
+  if(v.expected!=null) parts.push('已收盘 '+v.closed+'/'+v.expected)
+  if(v.first && v.last) parts.push(v.first+' 至 '+v.last)
+  if(v.missing?.length) parts.push('缺失示例 '+v.missing.join('、'))
+  if(v.extra?.length) parts.push('额外标签 '+v.extra.join('、'))
+  if(v.retry) parts.push('补查'+diagnosticLabel(v.retry))
+  if(v.as_of) parts.push('快照 '+v.as_of)
+  return parts.join(' · ')
+}

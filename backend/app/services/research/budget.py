@@ -377,6 +377,7 @@ class Budget:
                 active=[name for name, n in self.active.items() if n],
                 tool_counts=dict(self.tools_by_role),
                 repeat_counts=dict(self.repeat_counts),
+                memory_reads=deepcopy(self.context.memory_reads.records),
                 events=list(self.events),
                 stop=self.stop,
                 context_rounds=deepcopy(self.context.rounds),

@@ -105,6 +105,7 @@ def _refset(snapshot):
             refs.add(row["source"])
     refs.update(t["id"] for t in snapshot.get("tools", []) if t["ok"])
     if "watch_review_refs" in snapshot:
+        refs.update(t["tool"] for t in snapshot.get("tools", []) if t.get("ok") and t.get("tool"))
         return refs.intersection(snapshot["watch_review_refs"])
     return refs
 
@@ -547,6 +548,8 @@ class Team:
         cycle = self.budget.evidence_cycle
         if analysis and cycle:
             self.watch_started = cycle.clock().isoformat()
+            self.watch_offset = len(self.budget.context.audit)
+            self.budget.context.memory_reads.cache.clear()
         trade = run_type == "trade"
         accounts = {}
         if config.gotdx_url and (analysis or trade or self.options.collaborate or self.custom_team):
@@ -619,6 +622,9 @@ class Team:
                     with stage("collection"):
                         self.budget.tool("gotdx_historical_close", {"symbols":codes[:90]})
                         historical = market_feed.historical_close_context(codes, collected, phase=phase)
+                # Keep per-symbol diagnostics outside model inputs.
+                if historical is not prior_close:
+                    self.data["minute_diagnostics"] = historical.pop("diagnostics", [])
                 self.snapshot["historical_close"] = historical
                 context += "gotdx 已收盘研究数据（仅供研究，缺失或未请求的标的不可推断） " + json.dumps(historical,ensure_ascii=False,separators=(",", ":")) + "\n"
             live_ok = bool(report.get("complete")) and phase not in {"pre","unknown","non_trading"}

@@ -10,6 +10,7 @@ from app.services.token_estimator import estimate_messages_tokens as count
 from app.services.token_estimator import estimate_text_tokens as tokens
 
 from . import news_search
+from .memory_reads import MemoryReads
 
 SCREEN = "mx_screen_stocks"
 NEWS = news_search.NEWS
@@ -411,6 +412,7 @@ class Evidence:
 class MainContext:
     def __init__(self):
         self.searches = news_search.SearchLedger()
+        self.memory_reads = MemoryReads()
         self.audit = []
         self.views = {}
         self.history = set()

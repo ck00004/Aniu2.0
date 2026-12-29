@@ -175,6 +175,12 @@ def build_execution_report_payload(
                     symbol=check["symbol"],
                     query=q,
                     operation=check.get("operation"),
+                    evidence_roles=check.get("evidence_roles", {}),
+                    resolved_refs=check.get("resolved_refs", {}),
+                    invalid_refs=check.get("invalid_refs", []),
+                    original_invalid_refs=check.get("original_invalid_refs", []),
+                    correction=check.get("correction"),
+                    verdict=check.get("verdict"),
                     status=status,
                     reason=reason,
                     write_attempts=0

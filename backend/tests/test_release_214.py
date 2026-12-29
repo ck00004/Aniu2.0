@@ -108,7 +108,7 @@ def manual(api):
 
 def test_health_and_historical_20101_upgrade(api):
     assert api.get("/health").json() == {
-        "version": "2.1.10",
+        "version": "2.1.11",
         "schema_version": "2.1.4",
         "status": "ok",
     }

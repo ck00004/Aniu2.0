@@ -167,7 +167,7 @@ def read_results(decision):
     return out
 
 
-def tool_evidence(decision, *, limit=24):
+def tool_evidence(decision, *, limit=24, samples=True):
     rows = []
     for index, item in enumerate(decision.get("tool_calls") or []):
         if not isinstance(item, dict) or item.get("name") not in (
@@ -185,7 +185,7 @@ def tool_evidence(decision, *, limit=24):
         if not isinstance(result, dict):
             continue
         row = dict(id=f"T{index + 1}", tool=item["name"], ok=result.get("ok") is True)
-        if item["name"] in ("mx_query_market", "mx_search_news", "mx_screen_stocks"):
+        if samples and item["name"] in ("mx_query_market", "mx_search_news", "mx_screen_stocks"):
             row["query"] = str((item.get("arguments") or {}).get("query", ""))[:160]
             row["sample"] = compact(result.get("result"), 600)
         rows.append(row)

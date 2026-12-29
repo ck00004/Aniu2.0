@@ -56,13 +56,41 @@ def applicable(team, decision):
     )
 
 
-def _unknown(ref, index):
+def _safe(refs):
+    return sorted(
+        x if re.fullmatch(r"[a-zA-Z0-9_.:-]{1,48}", x) else "非标准引用" for x in refs
+    )
+
+
+def _correctable(ref, index, code):
     # A missing T handle can be corrected. A concrete failed read, revoked
     # event or a cross-target reference can never be relabelled.
-    return ref not in index.index and bool(re.fullmatch(r"T[0-9]+", ref))
+    if ref not in index.index and re.fullmatch(r"T[0-9]+", ref):
+        return True
+    if ref not in {
+        "overview",
+        "gotdx_overview",
+        "intraday_minutes",
+        "historical_close",
+    }:
+        return False
+    # A mis-scoped snapshot handle may be resubmitted only for an independently
+    # observed candidate. Never discard real stale data or a failed T/E reference.
+    if not index.rows.get(code) or code in (index.current or set()):
+        return False
+    report = index.snap.get("overview") or {}
+    if code in (report.get("missing") or []):
+        return False
+    if ref == "historical_close":
+        history = index.snap.get(ref) or {}
+        return code not in (history.get("missing") or [])
+    if ref == "intraday_minutes" and code in (index.snap.get("watch") or []):
+        return False
+    c = index.cycle
+    return 0 <= age(report.get("as_of"), c.clock()) < c.ttl
 
 
-def _repair(cycle, decision, index, plans):
+def _repair(cycle, decision, index, plans, attempted):
     """One bounded structured resubmission, never a general tool loop."""
     requests = {}
     counts = Counter(p.get("target_symbol") for p in plans)
@@ -75,7 +103,11 @@ def _repair(cycle, decision, index, plans):
             continue
         allowed = index.allowed(code)
         bad = set(p["evidence"]) - allowed
-        if not bad or not allowed or any(not _unknown(ref, index) for ref in bad):
+        if (
+            not bad
+            or not allowed
+            or any(not _correctable(ref, index, code) for ref in bad)
+        ):
             continue
         if (
             index.current is None
@@ -88,18 +120,25 @@ def _repair(cycle, decision, index, plans):
         requests[p["query"]] = {
             "plan": {k: p[k] for k in ("query", *FIELDS)},
             "allowed": sorted(allowed),
+            "roles": index.roles(code, sorted(allowed)),
+            "invalid": _safe(bad),
             "target_rows": list(index.rows[code].items())[-4:],
         }
     if (
         not requests
         or cycle.audit.get("watch_repair")
+        or cycle.budget.calls + len(requests) + 1 > cycle.budget.options.tools
         or cycle.budget.remaining() <= 15
     ):
         return
     settings = cycle.settings
-    cycle.audit["watch_repair"] = {"requested": len(requests), "accepted": 0}
+    cycle.audit["watch_repair"] = {
+        "requested": len(requests),
+        "accepted": 0,
+    }
     if not getattr(settings, "llm_model", None):
         return
+    attempted.update(requests)
     try:
         cycle.budget.round_reason = "watch_repair"
         with stage("strategy"):
@@ -152,6 +191,11 @@ def _repair(cycle, decision, index, plans):
         ):
             continue
         if not set(old["plan"]["evidence"]).intersection(old["allowed"]) <= set(refs):
+            continue
+        if (
+            not set(refs).intersection(old["roles"].get("direct", []))
+            and old["target_rows"]
+        ):
             continue
         cycle.budget.tool(TOOL, args)
         result, draft = execution_plan_service.execute_tool(
@@ -209,8 +253,10 @@ class WatchBatch:
                 self.global_reason or "本轮自选清单或必需依据未通过核验"
             )
         plans = extract_planned_actions(decision["tool_calls"])
+        self.original = {p["query"]: list(p.get("evidence") or []) for p in plans}
+        self.attempted = set()
         if not self.global_reason and len(plans) <= 40:
-            _repair(cycle, decision, self.index, plans)
+            _repair(cycle, decision, self.index, plans, self.attempted)
         self.plans = extract_planned_actions(decision["tool_calls"])
         self.count = Counter(p.get("target_symbol") for p in self.plans)
         self.team.data["watch_checks"] = decision["watch_checks"] = []
@@ -247,24 +293,14 @@ class WatchBatch:
             return issue
         bad = set(plan["evidence"]) - self.index.allowed(code)
         if bad:
-            check["invalid_refs"] = sorted(
-                x if re.fullmatch(r"[a-zA-Z0-9_.:-]{1,48}", x) else "非标准引用"
-                for x in bad
-            )
+            check["invalid_refs"] = _safe(bad)
             return "自选证据引用无法核实" + (
                 "（gotdx_overview 无目标报价）" if "watch_targets" in bad else ""
             )
         names = self.index.names[code]
         if len(names) != 1 or (name and names != {name}):
             return "无法从本轮结构化记录核实股票代码及名称"
-        if code not in self.index.current and not any(
-            r == "watch_targets"
-            or self.index.tool_ref(r, code) in self.index.rows.get(code, {})
-            or (r == "overview" and code in self.index.quotes)
-            or (r == "historical_close" and code in self.index.history)
-            or (r == "intraday_minutes" and code in self.index.minutes)
-            for r in plan["evidence"]
-        ):
+        if code not in self.index.current and not check["evidence_roles"].get("direct"):
             return "缺少与当前标的对应的直接证据"
         return self.index.check(code, plan["evidence"])
 
@@ -279,6 +315,30 @@ class WatchBatch:
                 "status": "blocked",
                 "evidence": p.get("evidence", []),
             }
+            original = self.original[p["query"]]
+            check["resolved_refs"] = {
+                ref: ident
+                for ref in check["evidence"]
+                if ref not in self.index.index
+                and (ident := self.index.tool_ref(ref, code))
+                and ident in self.index.allowed(code)
+            }
+            roles = self.index.roles(code, check["evidence"])
+            bad = _safe(set(original) - self.index.allowed(code))
+            attempted = p["query"] in self.attempted
+            check.update(
+                evidence_roles={key: _safe(values) for key, values in roles.items()},
+                original_invalid_refs=bad,
+                correction="repaired"
+                if original != check["evidence"]
+                else "rejected"
+                if attempted
+                else "ineligible"
+                if bad
+                else "classified"
+                if roles.get("pool")
+                else "none",
+            )
             self.checks[p["query"]] = check
             self.team.data["watch_checks"].append(check)
             issue = self.problem(p, check)
@@ -316,6 +376,10 @@ class WatchBatch:
                 self.team.options,
                 cancel=c.budget.cancel,
             )
+            if isinstance(review.get("evidence"), list):
+                rejected = set(review["evidence"]) - set(frozen["watch_review_refs"])
+                if rejected and all(isinstance(r, str) for r in rejected):
+                    check["invalid_refs"] = _safe(rejected)
             if (
                 review.get("plan_id") != version
                 or not review.get("evidence")

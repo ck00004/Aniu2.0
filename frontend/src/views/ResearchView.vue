@@ -78,22 +78,27 @@
             <small>预算 {{d.options.tokens.toLocaleString()}} · {{Object.values(d.usage.stages).some(m=>m.estimated)?'含估算':'按回执统计'}}</small></div>
           <div>研究与决策工具<b>{{d.usage.tools}} <em>次</em></b><small>上限 {{d.options.tools}} 次</small></div>
         </div>
-        <section v-if="d.analysis_outcome || d.market_data_state || d.news_preparation" class="rd-surface">
+        <section v-if="d.analysis_outcome || d.market_data_state || d.news_preparation || d.watch_checks?.length || d.usage.memory_reads?.length || d.minute_diagnostics?.length" class="rd-surface">
           <h2>研究资料与写入资格</h2>
           <div v-if="d.analysis_outcome">
             <strong>{{ sessionLabel(d.analysis_outcome.phase) }} · {{ analysisLabel(d.analysis_outcome.status) }}</strong>
             <p v-for="note in d.analysis_outcome.notes" :key="note">{{note}}</p>
           </div>
           <p v-for="(count,key) in d.snapshot.historical_close?.failures" :key="key">{{ diagnosticLabel(String(key)) }} · {{count}} 只</p>
+          <p v-if="d.snapshot.historical_close?.gateway_issue">收盘采集 · {{diagnosticLabel(d.snapshot.historical_close.gateway_issue)}}</p>
+          <details v-if="d.minute_diagnostics?.length">
+            <summary>分钟线首轮异常与补查 · {{ d.minute_diagnostics.length }} 只</summary>
+            <p v-for="item in d.minute_diagnostics" :key="item.symbol">{{minuteSummary(item)}}</p>
+          </details>
+          <p v-if="d.usage.memory_reads?.length">记忆检索 · {{memorySummary(d.usage.memory_reads)}}</p>
           <div v-if="d.watch_checks?.length">
             <strong>自选逐项核验</strong>
             <p>此处只显示计划审核结果，实际变更请查看任务执行记录。</p>
             <p v-for="(item,i) in d.watch_checks" :key="i">
               {{ item.symbol }} · {{ item.operation==='ADD'?'添加':item.operation==='REMOVE'?'移除':'方向待核实' }}
               · {{item.status==='approved'?'计划通过':item.status==='blocked'?'已拦截':'待核验'}}
-              <span v-if="item.verdict"> · 复核 {{item.verdict}}</span>
               <span v-if="item.reason"> · {{item.reason}}</span>
-              <span v-if="item.invalid_refs?.length"> · 无效引用 {{item.invalid_refs.join('、')}}</span>
+              <span v-if="watchAudit(item)" style="display:block;overflow-wrap:anywhere">{{watchAudit(item)}}</span>
             </p>
             <p v-if="d.freshness?.watch_repair">引用修复 {{d.freshness.watch_repair.accepted}} / {{d.freshness.watch_repair.requested}} 项</p>
           </div>
@@ -222,7 +227,7 @@ import type { Desk, RecordDetail } from '@/features/research/types'
 import EventFeed from '@/features/research/EventFeed.vue'
 import Settings from '@/features/research/Settings.vue'
 import Strategy from '@/features/research/Strategy.vue'
-import {analysisLabel,sessionLabel,diagnosticLabel,evidenceLabel,remaining,newsStep} from '@/features/research/freshness'
+import {analysisLabel,sessionLabel,diagnosticLabel,evidenceLabel,remaining,newsStep,minuteSummary,memorySummary,watchAudit} from '@/features/research/freshness'
 import Metrics from '@/features/research/Metrics.vue'
 import ReplayLab from '@/features/research/ReplayLab.vue'
 import MarketBoard from '@/features/research/MarketBoard.vue'

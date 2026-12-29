@@ -48,6 +48,7 @@ export interface MxNewsCall {
   saved:number, delivered:boolean
 }
 export interface Usage {
+  memory_reads?:{status:string,reused?:boolean,count?:number}[]
   repeat_counts?:Record<string,number>
   mx_news?: MxNewsCall[] | null
   mx_news_verified?: boolean | null
@@ -109,7 +110,8 @@ export interface Regime {
 export interface RegimeHistory {rows:Regime[],validation:{phase:string,count:number,mean:number,positive:number}[]}
 export interface RecordDetail {
   analysis_outcome?:{status:string,phase?:string|null,notes:string[],plans:number,expired:string[],degraded:boolean,history_verified:boolean,research_only:boolean}
-  watch_checks?:{symbol:string,operation?:string,status:string,reason?:string,invalid_refs?:string[],verdict?:string}[]
+  minute_diagnostics?:import('./freshness.ts').MinuteDiagnostic[]
+  watch_checks?:{resolved_refs?:Record<string,string>,evidence_roles?:Record<string,string[]>,correction?:string,original_invalid_refs?:string[],symbol:string,operation?:string,status:string,reason?:string,invalid_refs?:string[],verdict?:string}[]
   freshness?:{ scope?:string,watch_repair?:{requested:number,accepted:number},max_age:number, eligible?:boolean, reason?:string, remaining?:number, renewals:number, slot?:string|null,
     news_checks?:{stage:string,seconds:number,reserve:number,samples:number,valid:boolean}[]
     review_reserve_s?:number, review_left_s?:number, review_market_s?:number, review_end_s?:number, review_samples?:number,
@@ -129,7 +131,7 @@ export interface RecordDetail {
   execution?: { overall_status: string, trades?: unknown[], cancels?: unknown[], self_selects?: unknown[], missing_required_tools: string[], blocked_actions: {reason:string}[] },
   notes: Record<string, Opinion>, review?: Opinion & { verdict: string },
   snapshot: {
-    historical_close?:{failures?:Record<string,number>}
+    historical_close?:{failures?:Record<string,number>,gateway_issue?:string}
     overview?:MarketReport,breadth_issues?:string[],breadth?:Regime, as_of?: string, watch?: string[], market?: string, stocks?: string, prior?: (Idea & {run_id: number})[],
     feeds?: { source: string, events: News[], used: boolean, new: number, revised: number, cached: number,
       total: number, incomplete: boolean, status: string, summary: string }[],

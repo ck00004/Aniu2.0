@@ -1054,6 +1054,13 @@ class LLMService:
         messages: list[dict[str, Any]] = [dict(m) for m in initial_messages]
         response_history: list[dict[str, Any]] = []
         tool_history: list[dict[str, Any]] = []
+        # Required-read and consistency followups append to this generation.
+        # Evidence numbers include earlier drafts and malformed calls as well.
+        prior_calls: list[dict[str, Any]] = []
+        if (budget := scope.get()) and budget.main_active() and budget.evidence_cycle:
+            offset = getattr(budget.evidence_cycle.team, "watch_offset", None)
+            if offset is not None:
+                prior_calls = budget.context.audit[offset:]
         empty_final_answer_retries = 0
         # 上下文溢出被动恢复（移植自原版 Aniu agent_loop 的
         # _generate_turn_with_context_recovery）：provider 报溢出后压缩
@@ -1095,7 +1102,9 @@ class LLMService:
                 if budget.options.collaborate or (
                     getattr(team, "watch_started", None) and scoped_analysis(team)
                 ):
-                    iteration_payload["tools"] = planning_tools(iteration_payload["tools"])
+                    iteration_payload["tools"] = planning_tools(
+                        iteration_payload["tools"], budget.evidence_cycle, prior_calls + tool_history
+                    )
             _emit("llm_request", iteration=iteration + 1, model=model)
             try:
                 response_payload = self._call_llm_stream(
@@ -1245,6 +1254,8 @@ class LLMService:
                             "result": error_result,
                         }
                     )
+                    if budget and budget.main_active() and budget.evidence_cycle and run_type == "analysis":
+                        budget.context.audit.append(tool_history[-1])
                     messages.append(
                         {
                             "role": "tool",
@@ -1281,7 +1292,14 @@ class LLMService:
                     )
 
                 news_stats = None
-                if budget and budget.main_active() and tool_name == "mx_search_news":
+                memory_info = None
+                if budget and tool_name == "memory_write":
+                    budget.context.memory_reads.cache.clear()
+                if budget and budget.main_active() and tool_name == "memory_read":
+                    tool_result, memory_at, memory_info = budget.context.memory_reads.invoke(
+                        arguments, execute_once, budget.evidence_cycle
+                    )
+                elif budget and budget.main_active() and tool_name == "mx_search_news":
                     tool_result, news_stats = budget.context.searches.invoke(arguments, execute_once)
                 else:
                     tool_result = execute_once()
@@ -1304,6 +1322,8 @@ class LLMService:
                     "mx_get_positions",
                 }:
                     tool_history[-1]["read_at"] = datetime.now(timezone.utc).isoformat()
+                if memory_info is not None:
+                    tool_history[-1].update(read_at=memory_at, memory_read=memory_info)
                 tool_text = _safe_json_dumps(_slim_tool_result(tool_result))
                 if budget and budget.main_active():
                     tool_text = budget.context.register(tool_history[-1], tool_text, news_stats)

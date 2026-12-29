@@ -42,7 +42,7 @@ export interface BackendExecutionReportViewModel {
   verified: boolean
   trades: Array<{ symbol: string, action: string, quantity: number, statusText: string, tone: ActionTone }>
   cancels: Array<{ orderId: string, stockCode: string | null, statusText: string, tone: ActionTone }>
-  watchResults: Array<{ symbol: string, query: string, status: string, statusText: string, tone: ActionTone, reason: string }>
+  watchResults: Array<{ audit:string, symbol: string, query: string, status: string, statusText: string, tone: ActionTone, reason: string }>
   selfSelects: Array<{ query: string, statusText: string, tone: ActionTone }>
   notCalledClaims: Array<{ action: string, target: string }>
   blockedActions: Array<{ toolName: string, actionType: string, reason: string, target?:string, writeAttempts?:number }>

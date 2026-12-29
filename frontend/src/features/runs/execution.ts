@@ -1,3 +1,4 @@
+import { watchAudit } from '../research/freshness.ts'
 import type { RunActionResult, RunDetail } from '../../types.ts'
 import type {
   ActionTone, BackendExecutionReportViewModel, ExecutionSummaryViewModel, RunActionViewModel, SelfSelectChange,
@@ -257,7 +258,7 @@ export function getBackendExecutionReport(detail: RunDetail): BackendExecutionRe
       if (status === 'UNKNOWN') statusText = '待对账 · 勿重发'
       return {
         symbol: getStringValue(item.symbol) || '', query: getStringValue(item.query) || '',
-        status, statusText, tone: meta.tone, reason: getStringValue(item.reason) || '',
+        audit:watchAudit(item), status, statusText, tone: meta.tone, reason: getStringValue(item.reason) || '',
       }
     })
 

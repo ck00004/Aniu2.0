@@ -356,6 +356,7 @@
                 <div v-for="(item, index) in displayBackendExecutionReport.watchResults" :key="index" class="execution-report-row">
                   <span class="execution-report-main">
                     {{ item.query }}
+                    <small v-if="item.audit" style="display:block;overflow-wrap:anywhere">{{ item.audit }}</small>
                     <small v-if="item.reason" class="execution-report-reason">{{ item.reason }}</small>
                   </span>
                   <span class="execution-report-status" :class="'tone-' + item.tone">{{ item.statusText }}</span>
