@@ -151,8 +151,60 @@ def build_execution_report_payload(
             }
         )
 
+    watch_results = []
+    if decision.get("watch_scoped"):
+        verified = {entry["query"]: entry["status"] for entry in self_selects}
+        rejected = set(decision.get("watch_rejected") or [])
+        blocked_by_query = {
+            b["planned_action"]["query"]: b.get("reason")
+            for b in blocked_write_drafts
+            if (b.get("planned_action") or {}).get("action") == "MANAGE_SELF_SELECT"
+        }
+        for check in decision.get("watch_checks", []):
+            q = check["query"]
+            status = verified.get(q, "UNKNOWN")
+            reason = ""
+            if q in blocked_by_query:
+                status, reason = "BLOCKED_NOT_SENT", blocked_by_query[q]
+            elif q in rejected:
+                status, reason = "REJECTED", "上游明确拒绝"
+            elif status == "UNKNOWN":
+                reason = "需先核对远端状态"
+            watch_results.append(
+                dict(
+                    symbol=check["symbol"],
+                    query=q,
+                    operation=check.get("operation"),
+                    status=status,
+                    reason=reason,
+                    write_attempts=0
+                    if status in {"BLOCKED_NOT_SENT", "NOOP"}
+                    else 1
+                    if q in decision.get("watch_dispatched", [])
+                    else None,
+                )
+            )
+        unresolved_actions = [
+            r for r in unresolved_actions if r.get("symbol") not in rejected
+        ]
+        unresolved_count = max(
+            len(unresolved_actions), unresolved_count - len(rejected)
+        )
+
     # 总体状态（前端徽章）：按最严重的事实降序取值
-    if blocked_actions or not_called_claims:
+    if watch_results and (
+        unresolved_count or any(r["status"] == "UNKNOWN" for r in watch_results)
+    ):
+        overall = "UNKNOWN"
+    elif (
+        watch_results
+        and self_selects
+        and (blocked_actions or any(r["status"] == "REJECTED" for r in watch_results))
+    ):
+        overall = "PARTIAL"
+    elif watch_results and any(r["status"] == "REJECTED" for r in watch_results):
+        overall = "REJECTED"
+    elif blocked_actions or not_called_claims:
         overall = "NOT_CALLED"
     elif unresolved_count > 0 or unresolved_actions or any(
         item["status"] == "UNKNOWN" for item in self_selects
@@ -160,6 +212,8 @@ def build_execution_report_payload(
         overall = "UNKNOWN"
     elif trades or cancels:
         overall = "SUBMITTED"
+    elif watch_results and all(r["status"] == "NOOP" for r in watch_results):
+        overall = "NOOP"
     elif self_selects:
         overall = "VERIFIED"
     elif (decision.get("analysis_outcome") or {}).get("plans")==0 and not planned_actions:
@@ -185,6 +239,7 @@ def build_execution_report_payload(
         "market_reason": decision.get("market_reason"),
         "block_reasons": decision.get("block_reasons") or [],
         "analysis_outcome": decision.get("analysis_outcome"),
+        **({"watch_results": watch_results} if watch_results else {}),
         "data_validation_passed": data_validation_passed,
     }
 
@@ -286,7 +341,13 @@ def build_backend_execution_report(
             + "；".join(claimed_not_executed)
         )
 
-    if blocked_write_drafts and decision.get("review_block"):
+    if decision.get("watch_scoped"):
+        for row in decision.get("watch_checks", []):
+            if row.get("reason"):
+                lines.append(f"- {row['symbol']} 自选未发送，{row['reason']}")
+        for query in decision.get("watch_rejected", []):
+            lines.append(f"- 自选操作已被上游拒绝，{query}")
+    elif blocked_write_drafts and decision.get("review_block"):
         lines.append("- 计划已拦截，未发送写请求。" + str(decision["review_block"]))
         for issue in decision.get("block_reasons") or []:
             if issue not in decision["review_block"]:
@@ -309,6 +370,8 @@ def build_backend_execution_report(
             lines.append(f"- BLOCKED_NOT_SENT：{item.get('action')} {target}；写请求次数 0，不存在待回读或自动补发。")
 
     unresolved = int((execution_summary or {}).get("unresolved_count") or 0)
+    if decision.get("watch_scoped"):
+        unresolved = max(0, unresolved - len(decision.get("watch_rejected", [])))
     if unresolved > 0:
         lines.append(
             f"- 未落地计划动作（FAILED/UNKNOWN）：{unresolved} 条，"

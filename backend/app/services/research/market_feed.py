@@ -503,6 +503,7 @@ def historical_close_context(codes, now, limit=90, *, phase=None):
         quotes=[],
         missing=[],
         not_requested=selected.copy(),
+        failures={},
         write_eligible=False,
         complete=False,
     )
@@ -533,7 +534,17 @@ def historical_close_context(codes, now, limit=90, *, phase=None):
                         or latest.get("time") != f"{day.isoformat()} {end}"
                         or not _valid_price(latest.get("price"))
                     ):
-                        raise FeedError("收盘证据不完整")
+                        if stats.get("forming"):
+                            error = "forming"
+                        elif stats.get("quarantined"):
+                            error = "quarantined"
+                        elif cov.get("closed") != expected or cov.get("missing"):
+                            error = "coverage"
+                        else:
+                            error = "close"
+                        out["failures"][error] = out["failures"].get(error, 0) + 1
+                        out["missing"].append(code)
+                        continue
                     out["quotes"].append(
                         dict(
                             symbol=code,
@@ -543,6 +554,9 @@ def historical_close_context(codes, now, limit=90, *, phase=None):
                         )
                     )
                 except (ValueError, TypeError, KeyError, IndexError, OverflowError):
+                    out["failures"]["request_or_format"] = (
+                        out["failures"].get("request_or_format", 0) + 1
+                    )
                     out["missing"].append(code)
     except FeedError:
         out["unavailable"] = True

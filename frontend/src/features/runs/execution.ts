@@ -194,6 +194,9 @@ const EXECUTION_REPORT_STATUS_META: Record<string, { label: string, tone: Action
   NOOP: { label: '已满足（未发送）', tone: 'neutral' },
   UNKNOWN: { label: '状态未确认', tone: 'warning' },
   NOT_CALLED: { label: '声明未执行', tone: 'error' },
+  PARTIAL: { label: '部分完成', tone: 'warning' },
+  REJECTED: { label: '上游拒绝', tone: 'error' },
+  BLOCKED_NOT_SENT: { label: '已拦截 · 未发送', tone: 'error' },
   BLOCKED_MISSING_DATA: { label: '已拦截', tone: 'error' },
   INCOMPLETE: { label: '数据不完整', tone: 'warning' },
   NO_ACTION: { label: '本轮无写操作', tone: 'neutral' },
@@ -238,6 +241,23 @@ export function getBackendExecutionReport(detail: RunDetail): BackendExecutionRe
         stockCode: getStringValue(item.stock_code) || null,
         statusText: meta.label,
         tone: meta.tone,
+      }
+    })
+
+  const watchResults = (Array.isArray(payload.watch_results) ? payload.watch_results : [])
+    .filter((item): item is Record<string, unknown> => !!item && typeof item === 'object' && typeof item.query === 'string')
+    .map((item) => {
+      const raw = getStringValue(item.status) || ''
+      const status = ['VERIFIED','NOOP','REJECTED','BLOCKED_NOT_SENT'].includes(raw) ? raw : 'UNKNOWN'
+      const meta = getReportStatusMeta(status)
+      let statusText = meta.label
+      if (status === 'VERIFIED' && item.operation === 'ADD') statusText = '已添加 · 回读确认'
+      if (status === 'VERIFIED' && item.operation === 'REMOVE') statusText = '已移除 · 回读确认'
+      if (status === 'BLOCKED_NOT_SENT' && item.write_attempts === 0) statusText += '（0次）'
+      if (status === 'UNKNOWN') statusText = '待对账 · 勿重发'
+      return {
+        symbol: getStringValue(item.symbol) || '', query: getStringValue(item.query) || '',
+        status, statusText, tone: meta.tone, reason: getStringValue(item.reason) || '',
       }
     })
 
@@ -301,6 +321,7 @@ export function getBackendExecutionReport(detail: RunDetail): BackendExecutionRe
     trades,
     cancels,
     selfSelects,
+    watchResults,
     notCalledClaims,
     blockedActions,
     unresolvedActions,

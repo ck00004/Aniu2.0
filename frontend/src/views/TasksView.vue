@@ -318,7 +318,8 @@
               </span>
             </div>
             <p class="execution-report-hint">
-              操作状态以后端记录为准。已提交的委托仍需核对成交情况。
+              <template v-if="displayBackendExecutionReport.watchResults.length">自选增删以回读结果为准，不涉及交易委托。</template>
+              <template v-else>操作状态以后端记录为准。已提交的委托仍需核对成交情况。</template>
             </p>
 
             <div v-if="displayBackendExecutionReport.trades.length" class="execution-report-group">
@@ -349,7 +350,19 @@
               </div>
             </div>
 
-            <div v-if="displayBackendExecutionReport.selfSelects.length" class="execution-report-group">
+            <div v-if="displayBackendExecutionReport.watchResults.length" class="execution-report-group">
+              <span class="execution-report-group-label">自选逐项结果</span>
+              <div class="execution-report-rows">
+                <div v-for="(item, index) in displayBackendExecutionReport.watchResults" :key="index" class="execution-report-row">
+                  <span class="execution-report-main">
+                    {{ item.query }}
+                    <small v-if="item.reason" class="execution-report-reason">{{ item.reason }}</small>
+                  </span>
+                  <span class="execution-report-status" :class="'tone-' + item.tone">{{ item.statusText }}</span>
+                </div>
+              </div>
+            </div>
+            <div v-else-if="displayBackendExecutionReport.selfSelects.length" class="execution-report-group">
               <span class="execution-report-group-label">自选股变更</span>
               <div class="execution-report-rows">
                 <div
@@ -377,7 +390,7 @@
               </div>
             </div>
 
-            <div v-if="displayBackendExecutionReport.blockedActions.length" class="execution-report-group">
+            <div v-if="!displayBackendExecutionReport.watchResults.length && displayBackendExecutionReport.blockedActions.length" class="execution-report-group">
               <span class="execution-report-group-label">数据门禁拦截</span>
               <div class="execution-report-rows">
                 <div
@@ -394,7 +407,7 @@
               </div>
             </div>
 
-            <div v-if="displayBackendExecutionReport.unresolvedActions.length" class="execution-report-group">
+            <div v-if="!displayBackendExecutionReport.watchResults.length && displayBackendExecutionReport.unresolvedActions.length" class="execution-report-group">
               <span class="execution-report-group-label">未落地计划动作</span>
               <div class="execution-report-rows">
                 <div
@@ -410,7 +423,7 @@
                 </div>
               </div>
             </div>
-            <div v-else-if="displayBackendExecutionReport.unresolvedCount > 0" class="execution-report-note tone-warning">
+            <div v-else-if="!displayBackendExecutionReport.watchResults.length && displayBackendExecutionReport.unresolvedCount > 0" class="execution-report-note tone-warning">
               未落地计划动作 {{ displayBackendExecutionReport.unresolvedCount }} 条，相关操作不得表述为已执行。
             </div>
             <div v-if="displayBackendExecutionReport.analysis" class="execution-report-note"
@@ -418,11 +431,11 @@
               <strong>{{ sessionLabel(displayBackendExecutionReport.analysis.phase) }} · {{ analysisLabel(displayBackendExecutionReport.analysis.status) }}</strong>
               <ul><li v-for="note in displayBackendExecutionReport.analysis.notes" :key="note">{{note}}</li></ul>
             </div>
-            <div v-if="displayBackendExecutionReport.blockReasons?.length" class="execution-report-note tone-error">
+            <div v-if="!displayBackendExecutionReport.watchResults.length && displayBackendExecutionReport.blockReasons?.length" class="execution-report-note tone-error">
               <strong>阻断原因</strong>
               <ul><li v-for="issue in displayBackendExecutionReport.blockReasons" :key="issue">{{ issue }}</li></ul>
             </div>
-            <div v-if="!displayBackendExecutionReport.dataValidationPassed && !displayBackendExecutionReport.analysis?.noAction" class="execution-report-note tone-error">
+            <div v-if="!displayBackendExecutionReport.watchResults.length && !displayBackendExecutionReport.dataValidationPassed && !displayBackendExecutionReport.analysis?.noAction" class="execution-report-note tone-error">
               {{ validationMessage(displayBackendExecutionReport.missingRequiredTools, displayBackendExecutionReport.marketReason) }}
             </div>
           </section>

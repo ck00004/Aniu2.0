@@ -84,6 +84,19 @@
             <strong>{{ sessionLabel(d.analysis_outcome.phase) }} · {{ analysisLabel(d.analysis_outcome.status) }}</strong>
             <p v-for="note in d.analysis_outcome.notes" :key="note">{{note}}</p>
           </div>
+          <p v-for="(count,key) in d.snapshot.historical_close?.failures" :key="key">{{ diagnosticLabel(String(key)) }} · {{count}} 只</p>
+          <div v-if="d.watch_checks?.length">
+            <strong>自选逐项核验</strong>
+            <p>此处只显示计划审核结果，实际变更请查看任务执行记录。</p>
+            <p v-for="(item,i) in d.watch_checks" :key="i">
+              {{ item.symbol }} · {{ item.operation==='ADD'?'添加':item.operation==='REMOVE'?'移除':'方向待核实' }}
+              · {{item.status==='approved'?'计划通过':item.status==='blocked'?'已拦截':'待核验'}}
+              <span v-if="item.verdict"> · 复核 {{item.verdict}}</span>
+              <span v-if="item.reason"> · {{item.reason}}</span>
+              <span v-if="item.invalid_refs?.length"> · 无效引用 {{item.invalid_refs.join('、')}}</span>
+            </p>
+            <p v-if="d.freshness?.watch_repair">引用修复 {{d.freshness.watch_repair.accepted}} / {{d.freshness.watch_repair.requested}} 项</p>
+          </div>
           <details v-if="d.snapshot.overview?.date_checks?.length || Object.keys(d.snapshot.overview?.filtered ?? {}).length">
             <summary>行情日期与过滤统计</summary>
             <p v-for="(check,i) in d.snapshot.overview?.date_checks" :key="i">
@@ -130,7 +143,8 @@
         <section v-if="d.freshness" class="rd-surface">
           <h3>决策证据时效</h3>
           <p v-for="(check,i) in d.freshness.news_checks" :key="i">资讯{{evidenceLabel(check.stage)}} · {{check.valid?'有效':'未核验'}} · 余量 {{check.seconds}} 秒 · 预留 {{check.reserve}} 秒 · 主模型样本 {{check.samples}} 次</p>
-          <p v-if="d.freshness.eligible!=null && d.analysis_outcome?.plans!==0">决策时证据核验 · {{d.freshness.eligible ? "通过，发送前仍需复核" : "未通过，本轮只读"}} {{d.freshness.block_reasons?.length?'':d.freshness.reason}}</p>
+          <p v-if="d.freshness.scope==='watchlist'">自选按标的核验，交易权限不适用。</p>
+          <p v-else-if="d.freshness.eligible!=null && d.analysis_outcome?.plans!==0">决策时证据核验 · {{d.freshness.eligible ? "通过，发送前仍需复核" : "未通过，本轮只读"}} {{d.freshness.block_reasons?.length?'':d.freshness.reason}}</p>
           <ul v-if="d.freshness.block_reasons?.length"><li v-for="issue in d.freshness.block_reasons" :key="issue">{{issue}}</li></ul>
           <p v-if="d.freshness.review_reserve_s!=null">复核预留 {{d.freshness.review_reserve_s}} 秒 · 近期样本 {{d.freshness.review_samples ?? 0}} 次
             <span v-if="d.freshness.review_left_s!=null"> · 复核前最短余量 {{d.freshness.review_left_s}} 秒 · 行情余量 {{d.freshness.review_market_s}} 秒</span>

@@ -1835,7 +1835,9 @@ class AniuService:
                     if cycle.retired:
                         llm_response = self._merge_llm_response_payloads(cycle.responses, llm_response)
                     break
-                if team.options.collaborate and team.data["plans"]:
+                if (team.options.collaborate or cycle.watch_batch) and team.data[
+                    "plans"
+                ]:
                     team.save()
                     team.budget.check()
                 automation_phase = "execution"
@@ -1881,7 +1883,8 @@ class AniuService:
                     f"{finalized_answer}\n\n{backend_execution_report}".strip()
                 )
                 if team.snapshot.get("overview") is not None and not (
-                    (decision.get("analysis_outcome") or {}).get("research_only") and not outcome.planned
+                    (decision.get("analysis_outcome") or {}).get("research_only")
+                    and (not outcome.planned or cycle.watch_batch)
                 ):
                     from app.services.research.market_feed import summary as market_summary
                     finalized_answer += "\n\n" + market_summary(team.snapshot["overview"])
@@ -3553,8 +3556,22 @@ class AniuService:
             return decision, llm_request, llm_response, runtime_trace
         _emit = emit if callable(emit) else (lambda *_a, **_kw: None)
 
-        missing = missing_required_tools(run_type, decision)
+        def required_for_plan(candidate):
+            from app.services.research.watch_gate import applicable
 
+            missing = missing_required_tools(run_type, candidate)
+            budget = scope.get()
+            if run_type == "analysis" and budget and budget.evidence_cycle:
+                team = budget.evidence_cycle.team
+                if applicable(team, candidate):
+                    # Preserve research gaps even when a plan only depends on
+                    # the watchlist and its own individually verified sources.
+                    team.data["analysis_gaps"] = sorted(missing)
+                    return missing.intersection({"mx_get_self_selects"})
+                team.data.pop("analysis_gaps", None)
+            return missing
+
+        missing = required_for_plan(decision)
         if not missing:
             decision["data_validation_passed"] = True
             return decision, llm_request, llm_response, runtime_trace
@@ -3615,7 +3632,7 @@ class AniuService:
             runtime_trace = followup_runtime_trace
             # 第三轮复审 P0：followup 后重新执行完整覆盖校验
             # （含逐标的 memory_read），不得只重查静态工具。
-            missing = missing_required_tools(run_type, decision)
+            missing = required_for_plan(decision)
             if not decision["plan_revisions"][-1]["actions"]:
                 # Even a withdrawn draft must not erase an incomplete evidence audit.
                 missing |= missing_required_tools(run_type, {"tool_calls": [

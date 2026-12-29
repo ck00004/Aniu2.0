@@ -81,6 +81,7 @@ class EvidenceCycle:
     def __init__(self, team, worker, key, text, meta, clock):
         self.team = team
         self.worker = worker
+        self.watch_batch = None
         self.key = key
         self.clock = clock
         self.start = clock()
@@ -215,6 +216,10 @@ class EvidenceCycle:
         if reason:
             raise RenewDecision(reason, [], [])
         left = self.window()
+        from .watch_gate import applicable
+
+        if applicable(self.team, decision):
+            return left["task"] <= self.reserve()
         if (
             min(left.values()) <= 0
             or min(left["task"], left.get("phase", 9999)) <= self.reserve()
@@ -460,6 +465,15 @@ class EvidenceCycle:
         if self.retired is not None or not self.running:
             return None
         self.budget.check()
+        from .watch_gate import applicable
+
+        if self.watch_batch or applicable(
+            self.team,
+            decision
+            if decision is not None
+            else {"tool_calls": self.budget.context.audit},
+        ):
+            return None
         left = self.window()
         report = self.team.snapshot.get("overview")
         if self.team.data.get("validation_issues") or (
@@ -647,6 +661,15 @@ class EvidenceCycle:
         if decision.get("review_block") != "。".join(reasons):
             reasons.append(decision.get("review_block"))
         reasons.append(self.suppress_reason)
+        if self.watch_batch:
+            # Retain global diagnostics, but never authorize a trade with this scope.
+            state = (self.meta or {}).get("background_snapshot_state")
+            if not fresh and state == "ready":
+                state = "stale" if left["news"] <= 0 else "revised"
+            if left.get("market", 1) <= 0 or left.get("phase", 1) <= 0:
+                self.team.data.setdefault("market_data_state", {})["fresh"] = False
+            self.budget.snapshot_validator = None
+            return self.watch_batch.finalize(left, state)
         issue = self.suppress_reason
         if left.get("phase", 1) <= 0 or left.get("market", 1) <= 0:
             issue = (

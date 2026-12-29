@@ -242,6 +242,7 @@ class Feed:
                 invalidated_ids=invalidated,
                 invalidated_total=invalidated_total,
                 feed_revision=self.revision,
+                last_event_id=latest,
                 feed_id=self.feed,
                 feed_profile=self.profile,
                 feed_day=self.day,

@@ -119,6 +119,8 @@ class MXClient:
                 from app.services.research.budget import scope
                 if scope.get() is not None or dispatch_cancel.get() is not None:
                     options["timeout"] = dispatch_timeout(trading=endpoint != "/api/claw/self-select/manage")
+                    if batch := getattr(scope.get(), "watch_batch", None):
+                        batch.bind_http(endpoint, payload)
             if stats is not None:
                 stats["sent"] = True
             try:

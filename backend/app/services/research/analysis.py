@@ -167,7 +167,7 @@ def read_results(decision):
     return out
 
 
-def tool_evidence(decision):
+def tool_evidence(decision, *, limit=24):
     rows = []
     for index, item in enumerate(decision.get("tool_calls") or []):
         if not isinstance(item, dict) or item.get("name") not in (
@@ -189,4 +189,4 @@ def tool_evidence(decision):
             row["query"] = str((item.get("arguments") or {}).get("query", ""))[:160]
             row["sample"] = compact(result.get("result"), 600)
         rows.append(row)
-    return rows[-24:]
+    return rows if limit is None else rows[-limit:]

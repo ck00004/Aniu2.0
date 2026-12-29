@@ -230,7 +230,7 @@ def review_targets(team, decision, plans, refs):
 
 
 def planning_tools(tools):
-    """Require planning fields only on collaboration requests. Keep global schemas immutable."""
+    """Require planning fields on collaborative or live analysis requests. Keep global schemas immutable."""
     output = []
     for tool in tools:
         spec = tool.get("function") or {}

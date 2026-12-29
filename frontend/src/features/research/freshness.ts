@@ -6,7 +6,7 @@ const text: Record<string,string> = {
   final:'决策核验', market_expired:'行情已过期', news_expired:'资讯已过期',
   market_short:'行情剩余时间不足', news_short:'资讯剩余时间不足',
   batch_ready:'本时段批次已到达', news_revised:'资讯已修订',
-  initial:'初次决策', redecision:'重新决策', tool_results:'回传工具结果', empty_retry:'空回复重试',
+  watch_repair:'自选引用修复', initial:'初次决策', redecision:'重新决策', tool_results:'回传工具结果', empty_retry:'空回复重试',
   required_tools:'补查必需工具', self_select:'自选一致性检查', trade:'交易一致性检查',
   ready:'就绪', pending:'等待中', stale:'已过期', revised:'已修订', failed:'预处理失败',
   partial:'部分可用', unavailable:'无可用来源', interrupted:'服务重启中断',
@@ -45,13 +45,14 @@ export function validationMessage(missing:string[], reason?:string|null) {
 }
 
 const analysis: Record<string,string> = {
-  completed:'分析完成', degraded:'数据降级', expired:'证据过期', blocked:'计划已拦截',
+  partial:'部分计划通过', completed:'分析完成', degraded:'数据降级', expired:'证据过期', blocked:'计划已拦截',
 }
 const phases: Record<string,string> = {
   pre:'盘前', auction:'集合竞价', morning:'上午交易', lunch:'午休', afternoon:'下午交易',
   closed:'盘后', non_trading:'非交易日', unknown:'日历未确认',
 }
 const diagnostics: Record<string,string> = {
+  coverage:'分钟覆盖不足', forming:'含未收盘分钟', quarantined:'异常分钟已隔离', close:'收盘价无效', request_or_format:'请求或格式异常',
   overview:'自选行情', indices:'指数', match:'日期一致', mismatch:'日期不符', invalid:'日期无效', missing:'缺失',
   date:'日期未通过', invalid_code:'无效代码', prev_close:'昨收无效', clock:'时间异常', price:'价格异常',
   malformed:'格式异常', request:'请求异常', heartbeat_failed:'心跳失败', empty_heartbeat:'心跳为空',

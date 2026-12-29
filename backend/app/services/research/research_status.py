@@ -37,6 +37,7 @@ def outcome(team, decision, *, reasons, left, news_state):
     other = [name for name in missing if name != "gotdx_overview"]
     degraded = bool(
         other
+        or team.data.get("analysis_gaps")
         or team.data.get("research_degraded")
         or (expected_history and not history_ok)
         or (hist and not history_ok)
@@ -57,6 +58,8 @@ def outcome(team, decision, *, reasons, left, news_state):
         else "completed"
     )
     notes = []
+    if team.data.get("analysis_gaps"):
+        notes.append("分析资料缺失 " + "、".join(team.data["analysis_gaps"]))
     if hist or expected_history:
         desc = PHASES.get(phase, "研究")
         if hist.get("date") and hist.get("quotes"):
@@ -65,8 +68,16 @@ def outcome(team, decision, *, reasons, left, news_state):
             )
         else:
             notes.append(f"{desc}未能确认已收盘行情，不作实时推断。")
+        if hist and not history_ok:
+            notes.append(
+                f"已收盘分钟线要求每只 {hist.get('expected', 0)} 根，缺失 {len(hist.get('missing', []))} 只，未请求 {len(hist.get('not_requested', []))} 只。"
+            )
     if expected_history:
-        notes.append("实时行情未取得写入资格。历史快照不能授权操作。")
+        notes.append(
+            "历史快照不能授权买卖或撤单。"
+            if decision.get("watch_scoped")
+            else "实时行情未取得写入资格。历史快照不能授权操作。"
+        )
     elif "gotdx_overview" in missing:
         notes.append("实时行情未通过核验，缺失部分不可推断。")
     if stale:
@@ -75,7 +86,11 @@ def outcome(team, decision, *, reasons, left, news_state):
         )
         notes.append("、".join(labels[s] for s in stale) + "已过期或时间无效。")
     if news_state not in (None, "ready", "stale"):
-        notes.append("本时段资讯未完整核验。")
+        notes.append(
+            "后台资讯批次有变化，自选按直接引用逐项核验。"
+            if news_state == "revised" and decision.get("watch_scoped")
+            else "本时段资讯未完整核验。"
+        )
     if other:
         notes.append("其他必需数据未通过核验 " + "、".join(other))
     if not plans:

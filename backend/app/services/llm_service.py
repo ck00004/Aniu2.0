@@ -1087,9 +1087,15 @@ class LLMService:
                 thinking_enabled=thinking_enabled,
                 effort=reasoning_effort,
             )
-            if budget and budget.evidence_cycle and budget.options.collaborate:
+            if budget and budget.evidence_cycle:
+                from app.services.research.watch_gate import scoped_analysis
                 from app.services.research.watch_review import planning_tools
-                iteration_payload["tools"] = planning_tools(iteration_payload["tools"])
+
+                team = getattr(budget.evidence_cycle, "team", None)
+                if budget.options.collaborate or (
+                    getattr(team, "watch_started", None) and scoped_analysis(team)
+                ):
+                    iteration_payload["tools"] = planning_tools(iteration_payload["tools"])
             _emit("llm_request", iteration=iteration + 1, model=model)
             try:
                 response_payload = self._call_llm_stream(
@@ -1287,7 +1293,16 @@ class LLMService:
                         "result": tool_result,
                     }
                 )
-                if tool_name == "mx_get_self_selects":
+                if tool_name in {
+                    "mx_get_self_selects",
+                    "mx_screen_stocks",
+                    "mx_query_market",
+                    "mx_search_news",
+                    "memory_read",
+                    "mx_get_balance",
+                    "mx_get_orders",
+                    "mx_get_positions",
+                }:
                     tool_history[-1]["read_at"] = datetime.now(timezone.utc).isoformat()
                 tool_text = _safe_json_dumps(_slim_tool_result(tool_result))
                 if budget and budget.main_active():

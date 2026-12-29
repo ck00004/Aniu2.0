@@ -104,6 +104,8 @@ def _refset(snapshot):
         if row["used"]:
             refs.add(row["source"])
     refs.update(t["id"] for t in snapshot.get("tools", []) if t["ok"])
+    if "watch_review_refs" in snapshot:
+        return refs.intersection(snapshot["watch_review_refs"])
     return refs
 
 
@@ -430,6 +432,7 @@ class Team:
         self.options = Options.model_validate(getattr(settings, "research", {}))
         self.budget = Budget(self.options, cancel)
         self.snapshot = {}
+        self.watch_started = None
         prompts = getattr(settings, "prompt_templates", None)
         self.custom_team = isinstance(prompts, dict) and any(
             prompts.get(f"agent_{key}_guidance") for key in PROMPTS
@@ -541,6 +544,9 @@ class Team:
         watch = None
         run_type = getattr(self.settings, "run_type", "analysis")
         analysis = run_type == "analysis"
+        cycle = self.budget.evidence_cycle
+        if analysis and cycle:
+            self.watch_started = cycle.clock().isoformat()
         trade = run_type == "trade"
         accounts = {}
         if config.gotdx_url and (analysis or trade or self.options.collaborate or self.custom_team):
@@ -812,6 +818,9 @@ class Team:
     @calling("research")
     def recheck_watch(self, client, decision):
         """Refresh list identity once after review, before our own first change."""
+        cycle = self.budget.evidence_cycle
+        if cycle and cycle.watch_batch:
+            return cycle.watch_batch.recheck(client)
         report = self.snapshot.get("overview")
         if (not report or not self.data.get("plans") or decision.get("review_block")
                 or not decision.get("data_validation_passed")):
@@ -837,6 +846,28 @@ class Team:
     def validate(self, decision):
         self.budget.check()
         self.snapshot["tools"] = tool_evidence(decision)
+        from .watch_gate import applicable, WatchBatch, scoped_analysis
+
+        cycle = self.budget.evidence_cycle
+        use_watch_gate = cycle and applicable(self, decision)
+        if (
+            cycle
+            and self.watch_started
+            and not use_watch_gate
+            and (drafts := extract_planned_actions(decision.get("tool_calls")))
+            and (
+                scoped_analysis(self)
+                or len({p["action"] == "MANAGE_SELF_SELECT" for p in drafts}) > 1
+            )
+        ):
+            decision["data_validation_passed"] = False
+            decision["missing_required_tools"] = sorted(
+                set(decision.get("missing_required_tools") or []) | {"analysis_scope"}
+            )
+            decision["review_block"] = "分析任务只允许独立自选计划"
+        if use_watch_gate:
+            cycle.watch_batch = WatchBatch(cycle, decision)
+            return cycle.watch_batch.validate(opinion)
         data = read_results(decision)
         if not self.options.collaborate:
             self.data["observed_fills"] = journal.capture(data.get("mx_get_orders"))

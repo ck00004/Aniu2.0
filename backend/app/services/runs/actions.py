@@ -216,7 +216,43 @@ def execute_decision(
     # 计划被拦截（不进入执行器），并记录拦截原因供审计。
     blocked_write_drafts: list[dict[str, Any]] = []
     block = decision.get("review_block")
-    if (
+    from ..research.budget import scope
+
+    batch = getattr(scope.get(), "watch_batch", None)
+    if batch or decision.get("watch_scoped"):
+        allowed = []
+        for item in planned_action_drafts:
+            query = item["planned_action"].get("query")
+            if (
+                batch
+                and batch.decision is decision
+                and batch.team.run_id == run_id
+                and getattr(settings, "run_type", None) == "analysis"
+                and not block
+                and decision.get("data_validation_passed")
+                and batch.permits(item)
+            ):
+                allowed.append(item)
+            else:
+                check = batch.checks.get(query, {}) if batch else {}
+                blocked_write_drafts.append(
+                    dict(
+                        item,
+                        phase="blocked_not_sent",
+                        write_attempts=0,
+                        reason=check.get("reason")
+                        or block
+                        or "本轮自选授权缺失或不匹配",
+                    )
+                )
+        planned_action_drafts = allowed
+        if blocked_write_drafts:
+            emit(
+                "stage",
+                stage="execution",
+                message=f"按标的拦截 {len(blocked_write_drafts)} 项自选操作",
+            )
+    elif (
         block or not bool(decision.get("data_validation_passed", True))
     ) and planned_action_drafts:
         blocked_write_drafts = [
@@ -261,6 +297,14 @@ def execute_decision(
             cancel_event=cancel_event,
         )
         blocked_write_drafts.extend(getattr(execution_result, "blocked", []))
+        if batch:
+            decision["watch_dispatched"] = sorted(batch.sent)
+            decision["watch_rejected"] = [
+                call["arguments"]["query"]
+                for call in execution_result.execution_tool_calls
+                if (call.get("result") or {}).get("watch_rejected")
+                and call.get("arguments", {}).get("query") in batch.sent
+            ]
         executed_actions = list(execution_result.executed_actions)
         execution_tool_calls = list(execution_result.execution_tool_calls)
         execution_summary = reconciler.summarize(

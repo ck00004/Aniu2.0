@@ -80,6 +80,7 @@ class Budget:
         self.repeat_counts = {}
         self.snapshot_validator = None
         self.market_validator = None
+        self.watch_batch = None
         self.lock = Lock()
         self.cost = self.calls = self.reserved = 0
         self.repetitions = {}
@@ -118,6 +119,8 @@ class Budget:
 
     def before_execution(self):
         self.check()
+        if self.watch_batch is not None:
+            self.watch_batch.before_send()
         # Revision verification may wait on SQLite. Recheck both clocks AFTER it.
         if self.snapshot_validator is not None and not self.snapshot_validator():
             self.stop = "后台资讯版本已改变，写操作需重新研究"

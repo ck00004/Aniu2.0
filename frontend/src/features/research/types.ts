@@ -109,7 +109,8 @@ export interface Regime {
 export interface RegimeHistory {rows:Regime[],validation:{phase:string,count:number,mean:number,positive:number}[]}
 export interface RecordDetail {
   analysis_outcome?:{status:string,phase?:string|null,notes:string[],plans:number,expired:string[],degraded:boolean,history_verified:boolean,research_only:boolean}
-  freshness?:{ max_age:number, eligible?:boolean, reason?:string, remaining?:number, renewals:number, slot?:string|null,
+  watch_checks?:{symbol:string,operation?:string,status:string,reason?:string,invalid_refs?:string[],verdict?:string}[]
+  freshness?:{ scope?:string,watch_repair?:{requested:number,accepted:number},max_age:number, eligible?:boolean, reason?:string, remaining?:number, renewals:number, slot?:string|null,
     news_checks?:{stage:string,seconds:number,reserve:number,samples:number,valid:boolean}[]
     review_reserve_s?:number, review_left_s?:number, review_market_s?:number, review_end_s?:number, review_samples?:number,
     background_candidates?:number, block_reasons?:string[],
@@ -128,6 +129,7 @@ export interface RecordDetail {
   execution?: { overall_status: string, trades?: unknown[], cancels?: unknown[], self_selects?: unknown[], missing_required_tools: string[], blocked_actions: {reason:string}[] },
   notes: Record<string, Opinion>, review?: Opinion & { verdict: string },
   snapshot: {
+    historical_close?:{failures?:Record<string,number>}
     overview?:MarketReport,breadth_issues?:string[],breadth?:Regime, as_of?: string, watch?: string[], market?: string, stocks?: string, prior?: (Idea & {run_id: number})[],
     feeds?: { source: string, events: News[], used: boolean, new: number, revised: number, cached: number,
       total: number, incomplete: boolean, status: string, summary: string }[],

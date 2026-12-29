@@ -49,11 +49,22 @@ _SELF_SELECT_OP_LOCK = threading.Lock()
 # "已不在列表"返回 NOOP_VERIFIED。
 # 修正：自选(?:股列表|股|列表)? 覆盖完整表述。
 _SELF_SELECT_TARGET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?:把|将)(.+?)(?:加入|添加到?|放入|纳入)(?:我的)?自选(?:股列表|股|列表)?"),
-    re.compile(r"(?:把|将)(.+?)(?:从)?(?:我的)?自选(?:股列表|股|列表)?(?:中)?(?:删除|移除|移出|去掉)"),
-    re.compile(r"(?:把|将)(.+?)(?:删除|移除|移出|去掉)(?:出)?(?:我的)?自选(?:股列表|股|列表)?"),
+    re.compile(
+        r"^从(?:我的)?自选(?:股列表|股|列表)?(?:中)?(?:删除|移除|移出|去掉)(.+)$"
+    ),
+    re.compile(
+        r"(?:把|将)(.+?)(?:加入|添加到?|放入|纳入)(?:我的)?自选(?:股列表|股|列表)?"
+    ),
+    re.compile(
+        r"(?:把|将)(.+?)(?:从)?(?:我的)?自选(?:股列表|股|列表)?(?:中)?(?:删除|移除|移出|去掉)"
+    ),
+    re.compile(
+        r"(?:把|将)(.+?)(?:删除|移除|移出|去掉)(?:出)?(?:我的)?自选(?:股列表|股|列表)?"
+    ),
     re.compile(r"(.+?)(?:加入|添加到?|放入|纳入)(?:我的)?自选(?:股列表|股|列表)?"),
-    re.compile(r"(.+?)(?:从)?(?:我的)?自选(?:股列表|股|列表)?(?:中)?(?:删除|移除|移出|去掉)"),
+    re.compile(
+        r"(.+?)(?:从)?(?:我的)?自选(?:股列表|股|列表)?(?:中)?(?:删除|移除|移出|去掉)"
+    ),
 )
 
 
@@ -758,11 +769,30 @@ class MXExecutionService:
             return {"ok": False, "tool_name": tool_name, "error": str(exc),
                     "summary": "未发送", "blocked_not_sent": True, "write_attempts": 0}
         except Exception as exc:
+            if tool_name == "mx_manage_self_select" and isinstance(client, MXClient):
+                from app.services.research.budget import scope
+
+                batch = getattr(scope.get(), "watch_batch", None)
+                if batch and batch.active and batch.active not in batch.sent:
+                    return dict(
+                        ok=False,
+                        tool_name=tool_name,
+                        blocked_not_sent=True,
+                        write_attempts=0,
+                        error="自选写入前核验失败，请核对清单、额度及未决意图",
+                        summary="未发送",
+                    )
             guidance = self._build_error_guidance(str(exc))
             return {
                 "ok": False,
                 "tool_name": tool_name,
                 "error": f"{str(exc)}{guidance}",
+                **(
+                    {"watch_rejected": True}
+                    if tool_name == "mx_manage_self_select"
+                    and isinstance(exc, MXBusinessRejected)
+                    else {}
+                ),
             }
 
     def _handle_query_market(
@@ -960,6 +990,11 @@ class MXExecutionService:
             current = fresh_state
         # fresh_state 为 None 表示无开放意图——沿用开头的快照即可
 
+        from app.services.research.budget import scope
+
+        watch_batch = getattr(scope.get(), "watch_batch", None)
+        if watch_batch and not watch_batch.consistent_identity(current):
+            raise WriteNotSent("发送前自选标的身份不一致，未发送")
         evidence = self._find_in_state(code, name, current)
         in_list = evidence is not None
         if (operation == "ADD" and in_list) or (
@@ -1030,7 +1065,9 @@ class MXExecutionService:
         )
         # 第十二轮复审 P1-1：回查结果持久化到意图——
         # verified（目标状态确认）/ unknown（跨轮阻塞，防重复写）。
-        if verified is None:
+        if verified is None or (
+            watch_batch and not watch_batch.consistent_identity(verified)
+        ):
             # 持久化 UNKNOWN：跨轮阻塞同标的同方向的重复写请求
             self_select_intent_service.mark_unknown(
                 ss_intent.id,

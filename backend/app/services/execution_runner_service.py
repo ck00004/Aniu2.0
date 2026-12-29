@@ -116,6 +116,8 @@ class ExecutionRunnerService:
                     if cancel_event is not None and cancel_event.is_set():
                         raise BudgetExceeded("运行已中止")
                     if (budget := scope.get()) is not None:
+                        if getattr(budget, "watch_batch", None):
+                            budget.watch_batch.activate(action_snapshot)
                         budget.before_execution()
                 except (BudgetExceeded, LLMStreamCancelled) as exc:
                     # A previous action may have succeeded. Only claim untouched drafts.
@@ -332,8 +334,11 @@ class ExecutionRunnerService:
         claimed = None
         with session_scope() as db:
             record = db.get(ResearchRecord, run_id)
-            if record and (record.payload.get("news_preparation")
-                           or record.payload.get("snapshot", {}).get("overview")):
+            if record and (
+                record.payload.get("watch_checks")
+                or record.payload.get("news_preparation")
+                or record.payload.get("snapshot", {}).get("overview")
+            ):
                 raise RuntimeError("历史行情或资讯授权不可重放，需重新运行任务")
             if record and record.payload.get("options", {}).get("collaborate"):
                 data = record.payload
