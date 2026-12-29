@@ -413,11 +413,16 @@
             <div v-else-if="displayBackendExecutionReport.unresolvedCount > 0" class="execution-report-note tone-warning">
               未落地计划动作 {{ displayBackendExecutionReport.unresolvedCount }} 条，相关操作不得表述为已执行。
             </div>
+            <div v-if="displayBackendExecutionReport.analysis" class="execution-report-note"
+              :class="displayBackendExecutionReport.analysis.status==='blocked'?'tone-error':displayBackendExecutionReport.analysis.status==='completed'?'':'tone-warning'">
+              <strong>{{ sessionLabel(displayBackendExecutionReport.analysis.phase) }} · {{ analysisLabel(displayBackendExecutionReport.analysis.status) }}</strong>
+              <ul><li v-for="note in displayBackendExecutionReport.analysis.notes" :key="note">{{note}}</li></ul>
+            </div>
             <div v-if="displayBackendExecutionReport.blockReasons?.length" class="execution-report-note tone-error">
               <strong>阻断原因</strong>
               <ul><li v-for="issue in displayBackendExecutionReport.blockReasons" :key="issue">{{ issue }}</li></ul>
             </div>
-            <div v-if="!displayBackendExecutionReport.dataValidationPassed" class="execution-report-note tone-error">
+            <div v-if="!displayBackendExecutionReport.dataValidationPassed && !displayBackendExecutionReport.analysis?.noAction" class="execution-report-note tone-error">
               {{ validationMessage(displayBackendExecutionReport.missingRequiredTools, displayBackendExecutionReport.marketReason) }}
             </div>
           </section>
@@ -568,7 +573,7 @@
 </template>
 
 <script setup lang="ts">
-import {validationMessage} from '@/features/research/freshness'
+import {validationMessage,analysisLabel,sessionLabel} from '@/features/research/freshness'
 import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 
 import { useAnalysisRuns } from '@/composables/useAnalysisRuns'

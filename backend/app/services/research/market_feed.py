@@ -110,6 +110,71 @@ def _session(day):
     return day in month.get("trading_days", [])
 
 
+def clock_phase(at):
+    hm = at.astimezone(SHANGHAI_TZ).strftime("%H:%M")
+    for end, name in (
+        ("09:15", "pre"),
+        ("09:30", "auction"),
+        ("11:30", "morning"),
+        ("13:00", "lunch"),
+        ("15:00", "afternoon"),
+    ):
+        if hm < end:
+            return name
+    return "closed"
+
+
+def market_phase(at):
+    now = at.astimezone(SHANGHAI_TZ)
+    if _session(now.date().isoformat()):
+        return clock_phase(now)
+    month = trading_calendar_service._load_calendar()["months"].get(
+        now.strftime("%Y-%m")
+    )
+    return (
+        "non_trading"
+        if month and isinstance(month.get("trading_days"), list)
+        else "unknown"
+    )
+
+
+def record_day(report, doc, kind, count, day):
+    value = doc.get("server_day")
+    raw = (
+        str(value)
+        if type(value) in (int, str) and re.fullmatch("[0-9]{8}", str(value))
+        else None
+    )
+    status = (
+        "match"
+        if raw == day
+        else "missing"
+        if value is None
+        else "mismatch"
+        if raw
+        else "invalid"
+    )
+    error = doc.get("day_error")
+    if error not in (
+        "heartbeat_failed",
+        "empty_heartbeat",
+        "invalid_heartbeat",
+        "busy",
+    ):
+        error = None
+    report["date_checks"].append(
+        dict(
+            endpoint=kind,
+            expected=day,
+            server_day=raw,
+            status=status,
+            reason=error,
+            count=count,
+        )
+    )
+    return status == "match"
+
+
 def _fresh(clock, now):
     dt = datetime.combine(now.date(), time.fromisoformat(clock), tzinfo=SHANGHAI_TZ)
     # Ignore stale fields during continuous trading, tolerate lunch and after-close snapshots.
@@ -189,10 +254,23 @@ def overview(client, codes, now, *, auction=False, indices=False, minutes=False)
         missing=[],
         indices={},
         auction_requested=auction,
+        date_checks=[],
+        filtered=dict(
+            invalid_code=0,
+            date=0,
+            missing=0,
+            prev_close=0,
+            clock=0,
+            price=0,
+            malformed=0,
+            request=0,
+        ),
         auction_only=[],
         issues=[],
     )
     requested = [c for c in codes if VALID.fullmatch(c)]
+    rejected = output["filtered"]
+    rejected["invalid_code"] = len(codes) - len(requested)
     day = now.strftime("%Y%m%d")
     trading = _session(now.date().isoformat())
     live = trading and minutes and _intraday(now)
@@ -219,8 +297,10 @@ def overview(client, codes, now, *, auction=False, indices=False, minutes=False)
             if live:
                 params["minutes"] = 1
             doc = request(client, "/v1/overview", **params)
-            if str(doc.get("server_day")) != day:
-                raise FeedError("行情服务器日期未确认")
+            if not record_day(output, doc, "overview", len(batch), day):
+                rejected["date"] += len(batch)
+                output["issues"].append("行情服务器日期未确认")
+                continue
             observed = datetime.fromisoformat(doc["received_at"]).astimezone(
                 SHANGHAI_TZ
             )
@@ -233,15 +313,22 @@ def overview(client, codes, now, *, auction=False, indices=False, minutes=False)
             found = [r["symbol"] for r in rows]
             if len(found) != len(set(found)) or set(found) - set(batch):
                 raise FeedError("行情代码冲突")
+            rejected["missing"] += len(batch) - len(found)
             for row in rows:
                 try:
                     auction_data = _auction(row, now) if auction else {}
                     pre = now.strftime("%H:%M") < "09:30"
-                    if (
-                        not _valid_price(row.get("prev_close"))
-                        or not _fresh(row.get("clock", "00:00:00"), now)
-                        or (not pre and not _valid_price(row.get("price")))
-                    ):
+                    reason = None
+                    if row.get("error") == "quote_unavailable":
+                        reason = "missing"
+                    elif not _valid_price(row.get("prev_close")):
+                        reason = "prev_close"
+                    elif not _fresh(row.get("clock", "00:00:00"), now):
+                        reason = "clock"
+                    elif not pre and not _valid_price(row.get("price")):
+                        reason = "price"
+                    if reason:
+                        rejected[reason] += 1
                         if auction_data.get("state") == "indicative":
                             output["auction_only"].append(
                                 {"symbol": row["symbol"], "auction": auction_data}
@@ -276,15 +363,17 @@ def overview(client, codes, now, *, auction=False, indices=False, minutes=False)
                                 _minute_issue(row)
                             )
                 except (KeyError, ValueError, TypeError):
+                    rejected["malformed"] += 1
                     continue
         except (KeyError, TypeError, ValueError, AttributeError) as e:
+            rejected["request"] += len(batch)
             output["issues"].append(
                 str(e) if isinstance(e, FeedError) else "行情格式异常"
             )
     if trading and indices:
         try:
             ix = request(client, "/v1/indices")
-            if str(ix.get("server_day")) == day:
+            if record_day(output, ix, "indices", 3, day):
                 for code in ("000001", "399001", "399006"):
                     row = ix["indices"].get(code, {})
                     if (
@@ -372,40 +461,93 @@ def detail_report(codes, now):
                 return report["intraday_minutes"]
         except FeedError:
             pass
-    return dict(usage=MINUTE_USAGE, unit="shares", by_symbol={}, errors={}, missing=list(codes))
+    return dict(
+        usage=MINUTE_USAGE, unit="shares", by_symbol={}, errors={}, missing=list(codes)
+    )
 
 
-def historical_close_context(codes, now, limit=8):
-    """Read only known prior trading-day closed bars; not a live quote or write gate."""
-    day = next((now.date()-timedelta(days=i) for i in range(1,8)
-                if _session((now.date()-timedelta(days=i)).isoformat())), None)
-    if day is None:
-        return dict(usage="无可核实的上一交易日", date=None, quotes=[], missing=list(codes[:limit]))
-    selected = list(codes[:limit]); found=[]; missing=[]
-    started=monotonic()
+def research_day(now, phase):
+    """A missing calendar month cannot establish the most recent session."""
+    if phase in ("closed", "lunch"):
+        return now.date() if _session(now.date().isoformat()) else None
+    if phase not in ("pre", "non_trading"):
+        return None
+    for offset in range(1, 32):
+        day = now.date() - timedelta(days=offset)
+        if _session(day.isoformat()):
+            return day
+        month = trading_calendar_service._load_calendar()["months"].get(
+            day.strftime("%Y-%m")
+        )
+        if not month or not isinstance(month.get("trading_days"), list):
+            break
+    return None
+
+
+def historical_close_context(codes, now, limit=90, *, phase=None):
+    """Only closed, explicitly dated research bars. Never promote them to overview."""
     from .budget import scope
+
+    now = now.astimezone(SHANGHAI_TZ)
+    phase = phase or market_phase(now)
+    day = research_day(now, phase)
+    expected, end = (120, "11:30:00") if phase == "lunch" else (240, "15:00:00")
+    selected = list(dict.fromkeys(codes))
+    out = dict(
+        usage="已收盘分钟线仅供研究，不能作为实时行情或写操作资格",
+        phase=phase,
+        date=day.isoformat() if day else None,
+        end=end,
+        expected=expected,
+        total=len(selected),
+        quotes=[],
+        missing=[],
+        not_requested=selected.copy(),
+        write_eligible=False,
+        complete=False,
+    )
+    if day is None or not selected:
+        return out
+    started = monotonic()
+    budget = scope.get()
     try:
         with gateway() as client:
-            for code in selected:
-                budget=scope.get()
-                if budget:
-                    budget.check()
-                if monotonic()-started>40:
-                    missing.extend([c for c in selected if c not in {q["symbol"] for q in found} and c not in missing]); break
+            for code in selected[:limit]:
+                if monotonic() - started >= 40 or (budget and budget.remaining() <= 22):
+                    break
+                out["not_requested"].pop(0)
                 try:
-                    r=load_minutes(client,[code],day,day,audit=True)
-                    stats=r["minute_stats"][code]
-                    cov=stats["coverage"].get(day.isoformat(),{})
-                    latest=stats["latest"]
-                    if cov.get("closed")!=240 or cov.get("missing")!=0 or stats.get("forming") or latest.get("time")!=f"{day.isoformat()} 15:00:00":
-                        missing.append(code); continue
-                    found.append(dict(symbol=code, close=latest["price"], time=latest["time"], closed_minutes=240))
-                except FeedError:
-                    missing.append(code)
+                    if not VALID.fullmatch(code):
+                        raise FeedError("无效代码")
+                    stats = load_minutes(client, [code], day, day, audit=True)[
+                        "minute_stats"
+                    ][code]
+                    cov = stats["coverage"].get(day.isoformat(), {})
+                    latest = stats["latest"]
+                    if (
+                        cov.get("closed") != expected
+                        or cov.get("missing") != 0
+                        or stats.get("forming")
+                        or stats.get("quarantined")
+                        or latest.get("is_closed") is False
+                        or latest.get("time") != f"{day.isoformat()} {end}"
+                        or not _valid_price(latest.get("price"))
+                    ):
+                        raise FeedError("收盘证据不完整")
+                    out["quotes"].append(
+                        dict(
+                            symbol=code,
+                            close=latest["price"],
+                            time=latest["time"],
+                            closed_minutes=expected,
+                        )
+                    )
+                except (ValueError, TypeError, KeyError, IndexError, OverflowError):
+                    out["missing"].append(code)
     except FeedError:
-        missing=selected
-    return dict(usage="仅上一交易日历史研究，日期与收盘覆盖明确，不能作为实时行情或写操作资格",date=day.isoformat(),
-                quotes=found,missing=missing,not_requested=list(codes[limit:]))
+        out["unavailable"] = True
+    out["complete"] = len(out["quotes"]) == len(selected)
+    return out
 
 
 def summary(r):
@@ -524,27 +666,51 @@ def _minute_path(doc):
 def _verified_closed_vwap(doc, ref, quote):
     """Gateway computes from its full validated bar set before wire truncation."""
     metric = doc.get("closed_session_vwap")
-    if not isinstance(metric, dict) or metric.get("scope") != "closed_regular_session_minutes":
+    if (
+        not isinstance(metric, dict)
+        or metric.get("scope") != "closed_regular_session_minutes"
+    ):
         return None
     try:
         stamp = datetime.fromisoformat(metric["as_of"])
         expected = sum(label <= ref.strftime("%H:%M") for label in MINUTE_ENDS)
-        volume, amount, price = metric["volume_shares"], metric["amount_yuan"], metric["price"]
-        if (stamp.tzinfo is None or stamp != ref or doc.get("quarantined", 0) != 0
-                or expected == 0 or type(metric["closed_minutes"]) is not int
-                or type(metric["expected_minutes"]) is not int
-                or metric["closed_minutes"] != expected or metric["expected_minutes"] != expected
-                or type(volume) is not int or not 0 < volume <= expected * 10**12
-                or type(amount) not in (float, int) or not isfinite(amount) or amount <= 0
-                or not _valid_price(price) or abs(price - amount / volume) > max(1e-8, price * 1e-8)):
+        volume, amount, price = (
+            metric["volume_shares"],
+            metric["amount_yuan"],
+            metric["price"],
+        )
+        if (
+            stamp.tzinfo is None
+            or stamp != ref
+            or doc.get("quarantined", 0) != 0
+            or expected == 0
+            or type(metric["closed_minutes"]) is not int
+            or type(metric["expected_minutes"]) is not int
+            or metric["closed_minutes"] != expected
+            or metric["expected_minutes"] != expected
+            or type(volume) is not int
+            or not 0 < volume <= expected * 10**12
+            or type(amount) not in (float, int)
+            or not isfinite(amount)
+            or amount <= 0
+            or not _valid_price(price)
+            or abs(price - amount / volume) > max(1e-8, price * 1e-8)
+        ):
             return None
         if _valid_price(quote.get("low")) and price < quote["low"] * 0.97:
             return None
         if _valid_price(quote.get("high")) and price > quote["high"] * 1.03:
             return None
-        return dict(scope=metric["scope"], as_of=ref.isoformat(), closed_minutes=expected,
-                    expected_minutes=expected, volume_shares=volume, amount_yuan=amount,
-                    price=price, usage="仅完整已收盘常规分钟的量额加权均价；排除未收盘及不明确的竞价边界，不冒充交易所累计均价。")
+        return dict(
+            scope=metric["scope"],
+            as_of=ref.isoformat(),
+            closed_minutes=expected,
+            expected_minutes=expected,
+            volume_shares=volume,
+            amount_yuan=amount,
+            price=price,
+            usage="仅完整已收盘常规分钟的量额加权均价；排除未收盘及不明确的竞价边界，不冒充交易所累计均价。",
+        )
     except (KeyError, ValueError, TypeError, OverflowError):
         return None
 
@@ -578,7 +744,11 @@ def _live_sample(quote, received):
             "rows": fresh,
             "quarantined": excluded,
         }
-        vwap = _verified_closed_vwap(quote["minutes"], ref, quote) if not excluded else None
+        vwap = (
+            _verified_closed_vwap(quote["minutes"], ref, quote)
+            if not excluded
+            else None
+        )
         if vwap:
             result["closed_session_vwap"] = vwap
         else:

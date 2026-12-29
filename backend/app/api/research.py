@@ -133,6 +133,7 @@ def research(before: int | None = None, db: Session = Depends(get_db)):
         S.run_type,
         S.started_at,
         func.json_extract(R.payload, "$.execution.overall_status").label("outcome"),
+        func.json_extract(R.payload, "$.analysis_outcome.status").label("analysis_status"),
         func.json_extract(R.payload, "$.usage.tokens").label("tokens"),
         func.json_extract(R.payload, "$.options.collaborate").label("assisted"),
         func.json_extract(R.payload, "$.validation_passed").label("validated"),

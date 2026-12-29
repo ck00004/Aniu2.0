@@ -56,7 +56,7 @@ const numbers=[
   {key:'tokens',name:'Token 预算',min:2048,max:5000000,hint:'没有用量回执时按内容估算，单轮回复可能超出'},
   {key:'tools',name:'工具调用上限',min:5,max:500,hint:'研究和主决策共享'},
   {key:'repeats',name:'相同查询上限',min:2,max:50,hint:'行情、选股、资讯和记忆查询'},
-  {key:'max_age',name:'研究快照时限（秒）',min:15,max:1800,hint:'协作模式从采集开始计时'},
+  {key:'max_age',name:'研究快照时限（秒）',min:15,max:1800,hint:'默认 600 秒。研究从采集时计时，资讯从原始截止时间计时'},
   {key:'max_orders',name:'单轮委托上限',min:1,max:50,hint:'协作模式下包含买入、卖出和撤单'},
 ] as const
 async function save(){

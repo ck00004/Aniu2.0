@@ -382,12 +382,7 @@ def trade_detail_codes(watch_codes, accounts, limit=TRADE_MINUTE_LIMIT):
 
 
 def _phase(at):
-    hm = at.strftime("%H:%M")
-    for end, name in (("09:15", "pre"), ("09:30", "auction"), ("11:30", "morning"),
-                      ("13:00", "lunch"), ("15:00", "afternoon")):
-        if hm < end:
-            return name
-    return "closed"
+    return market_feed.clock_phase(at)
 
 
 def market_expiry(as_of, max_age):
@@ -410,10 +405,16 @@ def market_expiry(as_of, max_age):
 def market_reason(report, expiry=None):
     """Retain the acquisition failure even when its timestamp is also missing."""
     issues = report.get("issues", [])
+    if report.get("phase")=="unknown":
+        return "calendar_unknown"
     if any("非已知交易日" in item for item in issues):
         return "non_trading"
     if any("清单" in item for item in issues):
         return "watch_changed"
+    if report.get("phase")=="pre":
+        return "pre_open"
+    if any(check["endpoint"]=="overview" and check["status"]!="match" for check in report.get("date_checks",[])):
+        return "server_day"
     if not report.get("quotes") and not report.get("complete") and report.get("total") != 0:
         return "upstream"
     if expiry:
@@ -456,7 +457,11 @@ class Team:
         self.data["strategy"] = (
             getattr(settings, "strategy_label", "") or self.data["prompt_id"]
         )
-        self.profile = digest(
+        self.profile = self.profile_for(self.options.max_age)
+
+    def profile_for(self, age):
+        settings = self.settings
+        return digest(
             compact(
                 [
                     settings.system_prompt
@@ -464,7 +469,7 @@ class Team:
                     else "",
                     getattr(settings, "task_prompt", ""),
                     getattr(settings, "prompt_templates", {}),
-                    self.options.model_dump(),
+                    dict(self.options.model_dump(), max_age=age),
                 ],
                 200000,
             )
@@ -515,6 +520,7 @@ class Team:
     def live_frame(self, client, sources):
         """Reacquire the entire live frame. Role opinions are background only."""
         before = self.snapshot.get("as_of")
+        prior_close = self.snapshot.get("historical_close")
         task = self.snapshot.get("task")
         self.snapshot.clear()
         if task is not None:
@@ -523,10 +529,10 @@ class Team:
             self.snapshot["background_research_at"] = self.data.setdefault("background_research_at", before)
         self.budget.snapshot_start = None
         self.emit("stage", stage="research", message="重采实时行情与账户，独立研究意见仅作背景")
-        return self.collect(client, sources, live_only=True)
+        return self.collect(client, sources, live_only=True, prior_close=prior_close)
 
     @calling("research")
-    def collect(self, client, sources, *, live_only=False):
+    def collect(self, client, sources, *, live_only=False, prior_close=None):
         self.budget.check()
         self.set_feeds(sources)
         self.snapshot["as_of"] = datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds")
@@ -542,7 +548,17 @@ class Team:
             watch = self.read(client, "mx_get_self_selects")
             with stage("collection"):
                 self.budget.tool("gotdx_overview", {})
-                report = market_feed.watch_report(watch, datetime.now(SHANGHAI_TZ), analysis)
+                collected = datetime.now(SHANGHAI_TZ)
+                report = market_feed.watch_report(watch, collected, analysis)
+            phase = market_feed.market_phase(collected)
+            report["phase"] = phase
+            # A live gateway response at 08:45 is still not an open market.
+            if phase in {"pre", "non_trading", "unknown"}:
+                report["complete"] = False
+            report["research_only"] = analysis and (
+                phase in {"pre", "non_trading", "unknown"}
+                or (phase in {"lunch","closed"} and not report.get("complete"))
+            )
             # Keep live-only evidence outside overview, which is reused by shadow runs.
             intraday = report.pop("intraday_minutes", None)
             if trade and market_feed._intraday(datetime.now(SHANGHAI_TZ)):
@@ -579,22 +595,34 @@ class Team:
                     intraday, ensure_ascii=False, separators=(",", ":")
                 ) + "\n"
             historical = None
-            if analysis and not market_feed._session(datetime.now(SHANGHAI_TZ).date().isoformat()):
+            if analysis and phase in {"pre","non_trading","closed","lunch","unknown"}:
                 try:
                     codes = market_feed.watch_codes(watch)
                 except market_feed.FeedError:
                     codes = []
-                with stage("collection"):
-                    self.budget.tool("gotdx_historical_close", {"symbols":codes[:8]})
-                    historical = market_feed.historical_close_context(codes,datetime.now(SHANGHAI_TZ))
+                # Reuse completed bars only within this run and for the same
+                # session, date and verified watchlist. Always re-read live quotes.
+                if (
+                    prior_close and prior_close.get("complete")
+                    and prior_close.get("phase") == phase
+                    and prior_close.get("date") == str(market_feed.research_day(collected, phase))
+                    and [q["symbol"] for q in prior_close["quotes"]] == codes
+                ):
+                    historical = prior_close
+                else:
+                    with stage("collection"):
+                        self.budget.tool("gotdx_historical_close", {"symbols":codes[:90]})
+                        historical = market_feed.historical_close_context(codes, collected, phase=phase)
                 self.snapshot["historical_close"] = historical
-                context += "gotdx 历史收盘研究 " + json.dumps(historical,ensure_ascii=False,separators=(",", ":")) + "\n"
+                context += "gotdx 已收盘研究数据（仅供研究，缺失或未请求的标的不可推断） " + json.dumps(historical,ensure_ascii=False,separators=(",", ":")) + "\n"
+            live_ok = bool(report.get("complete")) and phase not in {"pre","unknown","non_trading"}
             self.data["market_data_state"] = dict(
+                phase=phase, research_only=report["research_only"],
                 acquisition="available" if report.get("quotes") else "unavailable",
                 coverage_complete=bool(report.get("complete")),
-                fresh=bool(report.get("complete")) and market_feed._session(datetime.now(SHANGHAI_TZ).date().isoformat()),
+                fresh=live_ok,
                 historical_research_allowed=bool(historical and historical.get("quotes")),
-                write_eligible_market=bool(report.get("complete")) and market_feed._session(datetime.now(SHANGHAI_TZ).date().isoformat()),
+                write_eligible_market=live_ok,
             )
         if config.mx_breadth and (analysis or self.options.collaborate or self.custom_team):
             with stage("collection"):
@@ -823,8 +851,12 @@ class Team:
         ):
             try:
                 stamp = report.get("as_of")
-                self.budget.market_validator = lambda: market_expiry(stamp, self.options.max_age)
-                issue = self.budget.market_validator()
+                self.budget.market_validator = lambda: (
+                    "本时段证据仅供研究" if report.get("research_only") else market_expiry(stamp, self.options.max_age)
+                )
+                issue = market_expiry(stamp, self.options.max_age)
+                if report.get("research_only"):
+                    report["complete"] = False
                 if issue:
                     raise market_feed.FeedError(issue)
                 current = set(market_feed.watch_codes(data.get("mx_get_self_selects")))

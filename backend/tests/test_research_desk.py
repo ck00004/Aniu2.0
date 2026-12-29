@@ -269,7 +269,7 @@ def test_expiry_between_writes_and_after_restart(api, monkeypatch):
             for i in (1, 2)
         ],
     )
-    budget = Budget(Options(collaborate=True))
+    budget = Budget(Options(collaborate=True, max_age=300))
     budget.snapshot_start = monotonic()
 
     def first(**kwargs):

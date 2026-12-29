@@ -212,6 +212,7 @@ export function getBackendExecutionReport(detail: RunDetail): BackendExecutionRe
 
   const overallStatus = getStringValue(payload.overall_status) || 'UNKNOWN'
   const overallMeta = getReportStatusMeta(overallStatus)
+  const analysis = getObjectValue(payload.analysis_outcome)
 
   const trades = (Array.isArray(payload.trades) ? payload.trades : [])
     .filter((item): item is Record<string, unknown> => !!item && typeof item === 'object')
@@ -309,6 +310,13 @@ export function getBackendExecutionReport(detail: RunDetail): BackendExecutionRe
       blockReasons: [...new Set(payload.block_reasons.filter((s): s is string => typeof s === 'string' && !!s.trim()))],
     } : {}),
     ...(payload.market_reason ? { marketReason: getStringValue(payload.market_reason) } : {}),
+    ...(analysis && getStringValue(analysis.status) ? {analysis:{
+      status: String(analysis.status), phase: getStringValue(analysis.phase) || '',
+      notes: Array.isArray(analysis.notes) ? analysis.notes.filter((x):x is string=>typeof x==='string') : [],
+      noAction: analysis.plans === 0 && overallStatus === 'NO_ACTION' && !blockedActions.length &&
+        !unresolvedActions.length && !payload.unresolved_count && !trades.length && !cancels.length &&
+        !selfSelects.length && !notCalledClaims.length,
+    }} : {}),
     dataValidationPassed: payload.data_validation_passed !== false,
   }
 }

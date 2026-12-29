@@ -1721,7 +1721,7 @@ class AniuService:
                     )
             try:
                 research_context = team.collect(client, prefetched_context_meta or {})
-                if team.options.collaborate and team.snapshot.get("overview"):
+                if cycle.managed or (team.options.collaborate and team.snapshot.get("overview")):
                     cycle.load_review_times()
                 while True:
                     prefetched_context, prefetched_context_meta, research_context = cycle.handover(client, research_context)
@@ -1880,7 +1880,9 @@ class AniuService:
                 finalized_answer = (
                     f"{finalized_answer}\n\n{backend_execution_report}".strip()
                 )
-                if team.snapshot.get("overview") is not None:
+                if team.snapshot.get("overview") is not None and not (
+                    (decision.get("analysis_outcome") or {}).get("research_only") and not outcome.planned
+                ):
                     from app.services.research.market_feed import summary as market_summary
                     finalized_answer += "\n\n" + market_summary(team.snapshot["overview"])
                 decorated_final_answer = self._decorate_final_answer_with_sources(

@@ -6,7 +6,7 @@
       <div class="rd-right rd-row">
         <select v-if="desk?.runs.length && showRecord" v-model.number="id" aria-label="选择研究记录" @change="select(id)">
           <option v-for="run in desk.runs" :key="run.run_id" :value="run.run_id">
-            #{{run.run_id}}　{{formatMinuteTime(run.started_at)}} · {{run.run_type==='trade'?'交易':'分析'}} · {{run.assisted?'协作':'标准'}}
+            #{{run.run_id}}　{{formatMinuteTime(run.started_at)}} · {{run.run_type==='trade'?'交易':'分析'}} · {{run.assisted?'协作':'标准'}}{{run.analysis_status?' · '+analysisLabel(run.analysis_status):''}}
           </option>
         </select>
         <button class="control" v-if="desk?.before && showRecord" @click="load(true)">更早记录</button>
@@ -29,7 +29,7 @@
     <details v-if="quality.count && showRecord" class="rd-surface">
       <summary>运行质量 · 已加载 {{quality.count}} 轮研究记录</summary>
       <div class="rd-stats">
-        <div>数据校验通过<b>{{quality.validation}}</b></div>
+        <div>写入数据校验通过<b>{{quality.validation}}</b></div>
         <div>资讯读取就绪<b>{{quality.news}}</b></div>
         <div>就绪后失效<b>{{quality.expired}} 轮</b></div>
         <div>角色降级<b>{{quality.degraded}} 轮</b></div>
@@ -78,9 +78,21 @@
             <small>预算 {{d.options.tokens.toLocaleString()}} · {{Object.values(d.usage.stages).some(m=>m.estimated)?'含估算':'按回执统计'}}</small></div>
           <div>研究与决策工具<b>{{d.usage.tools}} <em>次</em></b><small>上限 {{d.options.tools}} 次</small></div>
         </div>
-        <section v-if="d.market_data_state || d.news_preparation" class="rd-surface">
+        <section v-if="d.analysis_outcome || d.market_data_state || d.news_preparation" class="rd-surface">
           <h2>研究资料与写入资格</h2>
-          <p v-if="d.market_data_state">行情采集 {{d.market_data_state.acquisition}} · 覆盖 {{d.market_data_state.coverage_complete?'完整':'不完整'}} · 时效 {{d.market_data_state.fresh?'有效':'缺失/过期'}} · 历史研究 {{d.market_data_state.historical_research_allowed?'有闭盘证据':'无已核验历史快照'}} · 行情写入资格 {{d.market_data_state.write_eligible_market?'通过行情项（其他门禁仍需验证）':'未通过'}}</p>
+          <div v-if="d.analysis_outcome">
+            <strong>{{ sessionLabel(d.analysis_outcome.phase) }} · {{ analysisLabel(d.analysis_outcome.status) }}</strong>
+            <p v-for="note in d.analysis_outcome.notes" :key="note">{{note}}</p>
+          </div>
+          <details v-if="d.snapshot.overview?.date_checks?.length || Object.keys(d.snapshot.overview?.filtered ?? {}).length">
+            <summary>行情日期与过滤统计</summary>
+            <p v-for="(check,i) in d.snapshot.overview?.date_checks" :key="i">
+              {{ diagnosticLabel(check.endpoint) }} · 预期 {{check.expected}} · 服务器 {{check.server_day ?? '未返回'}} · {{diagnosticLabel(check.status)}}
+              <span v-if="check.reason"> · {{diagnosticLabel(check.reason)}}</span>
+            </p>
+            <p v-for="(count,key) in d.snapshot.overview?.filtered" :key="key">{{diagnosticLabel(String(key))}} {{count}}</p>
+          </details>
+          <p v-if="d.market_data_state">实时行情 {{d.market_data_state.acquisition==='available'?'有报价':'无报价'}} · 覆盖 {{d.market_data_state.coverage_complete?'完整':'不完整'}} · 时效 {{d.market_data_state.fresh?'有效':'缺失/过期'}} · 历史研究 {{d.market_data_state.historical_research_allowed?'有闭盘证据':'无已核验历史快照'}} · 行情写入资格 {{d.market_data_state.write_eligible_market?'通过行情项（其他门禁仍需验证）':'未通过'}}</p>
           <p v-if="d.news_preparation">后台资讯批次 {{d.news_preparation.preparation_id ?? '—'}} · {{label(d.news_preparation.background_snapshot_state)}} · {{d.news_preparation.write_eligible?'通过资讯项':'未确认写入资格'}}
             <span v-if="d.news_preparation.used_sources"> · 分析来源 {{d.news_preparation.used_sources.join(' / ') || '无'}}</span>
             <span v-if="d.news_preparation.background_age_seconds != null"> · 读取时已过 {{d.news_preparation.background_age_seconds}} 秒</span>
@@ -117,7 +129,8 @@
           <span v-if="d.slot.prior_run"> · 上次运行 #{{d.slot.prior_run}}</span> · 截止 {{formatTime(d.slot.deadline)}}</small>
         <section v-if="d.freshness" class="rd-surface">
           <h3>决策证据时效</h3>
-          <p v-if="d.freshness.eligible!=null">决策时证据核验 · {{d.freshness.eligible ? "通过，发送前仍需复核" : "未通过，本轮只读"}} {{d.freshness.block_reasons?.length?'':d.freshness.reason}}</p>
+          <p v-for="(check,i) in d.freshness.news_checks" :key="i">资讯{{evidenceLabel(check.stage)}} · {{check.valid?'有效':'未核验'}} · 余量 {{check.seconds}} 秒 · 预留 {{check.reserve}} 秒 · 主模型样本 {{check.samples}} 次</p>
+          <p v-if="d.freshness.eligible!=null && d.analysis_outcome?.plans!==0">决策时证据核验 · {{d.freshness.eligible ? "通过，发送前仍需复核" : "未通过，本轮只读"}} {{d.freshness.block_reasons?.length?'':d.freshness.reason}}</p>
           <ul v-if="d.freshness.block_reasons?.length"><li v-for="issue in d.freshness.block_reasons" :key="issue">{{issue}}</li></ul>
           <p v-if="d.freshness.review_reserve_s!=null">复核预留 {{d.freshness.review_reserve_s}} 秒 · 近期样本 {{d.freshness.review_samples ?? 0}} 次
             <span v-if="d.freshness.review_left_s!=null"> · 复核前最短余量 {{d.freshness.review_left_s}} 秒 · 行情余量 {{d.freshness.review_market_s}} 秒</span>
@@ -195,7 +208,7 @@ import type { Desk, RecordDetail } from '@/features/research/types'
 import EventFeed from '@/features/research/EventFeed.vue'
 import Settings from '@/features/research/Settings.vue'
 import Strategy from '@/features/research/Strategy.vue'
-import {evidenceLabel,remaining,newsStep} from '@/features/research/freshness'
+import {analysisLabel,sessionLabel,diagnosticLabel,evidenceLabel,remaining,newsStep} from '@/features/research/freshness'
 import Metrics from '@/features/research/Metrics.vue'
 import ReplayLab from '@/features/research/ReplayLab.vue'
 import MarketBoard from '@/features/research/MarketBoard.vue'

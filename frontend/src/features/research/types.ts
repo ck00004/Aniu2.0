@@ -71,7 +71,7 @@ export interface Usage {
 export interface Run {
   run_id: number, started_at: string, model: string, profile: string, status: string, run_type: string,
   tokens: number, outcome: string, assisted: number
-  validated?:number|null, news_state?:string|null, news_eligible?:number|null,
+  analysis_status?:string|null, validated?:number|null, news_state?:string|null, news_eligible?:number|null,
   unsent?:number|null, unresolved?:number|null, degraded?:number|null
 }
 export interface NewsPreparation { id:number, started_at:string, finished_at:string|null, status:string,
@@ -92,6 +92,8 @@ export interface MarketQuote {
   auction?:{before_0920?:number|null,after_0920_change?:number|null,state:string,time?:string,price?:number,matched?:number,unmatched?:number,side?:string,points?:number}
 }
 export interface MarketReport {
+  date_checks?:{endpoint:string,expected:number|string,server_day:string|null,status:string,reason?:string|null,count:number}[]
+  filtered?:Record<string,number>
   source:string,as_of?:string,complete:boolean,total:number|null,quotes:MarketQuote[],auction_only?:Pick<MarketQuote,'symbol'|'auction'>[],missing:string[],issues:string[],auction_missing:string[],auction_requested?:boolean,
   indices?:Record<string,{price:number,prev_close:number,clock:string}>
 }
@@ -106,7 +108,9 @@ export interface Regime {
 }
 export interface RegimeHistory {rows:Regime[],validation:{phase:string,count:number,mean:number,positive:number}[]}
 export interface RecordDetail {
+  analysis_outcome?:{status:string,phase?:string|null,notes:string[],plans:number,expired:string[],degraded:boolean,history_verified:boolean,research_only:boolean}
   freshness?:{ max_age:number, eligible?:boolean, reason?:string, remaining?:number, renewals:number, slot?:string|null,
+    news_checks?:{stage:string,seconds:number,reserve:number,samples:number,valid:boolean}[]
     review_reserve_s?:number, review_left_s?:number, review_market_s?:number, review_end_s?:number, review_samples?:number,
     background_candidates?:number, block_reasons?:string[],
     waits?:{kind:string,ms:number,lock_busy:boolean,warm_active:boolean,producer:boolean,lock_wait_ms?:number}[],

@@ -39,7 +39,7 @@ class Options(BaseModel):
     tokens: int = Field(500000, ge=2048, le=5000000)
     tools: int = Field(100, ge=5, le=500)
     repeats: int = Field(5, ge=2, le=50)
-    max_age: int = Field(300, ge=15, le=1800)
+    max_age: int = Field(600, ge=15, le=1800)
     max_orders: int = Field(5, ge=1, le=50)
     effort: Literal["low", "medium", "high", "max"] = "medium"
 

@@ -162,6 +162,8 @@ def build_execution_report_payload(
         overall = "SUBMITTED"
     elif self_selects:
         overall = "VERIFIED"
+    elif (decision.get("analysis_outcome") or {}).get("plans")==0 and not planned_actions:
+        overall = "NO_ACTION"
     elif not data_validation_passed:
         overall = "INCOMPLETE"
     else:
@@ -182,6 +184,7 @@ def build_execution_report_payload(
         "missing_required_tools": missing_tools,
         "market_reason": decision.get("market_reason"),
         "block_reasons": decision.get("block_reasons") or [],
+        "analysis_outcome": decision.get("analysis_outcome"),
         "data_validation_passed": data_validation_passed,
     }
 
@@ -312,6 +315,10 @@ def build_backend_execution_report(
             "相关操作不得表述为已执行。"
         )
 
+    analysis=decision.get("analysis_outcome")
+    if analysis and not analysis.get("plans") and not blocked_write_drafts and not executed_actions:
+        lines.extend("- "+text for text in analysis["notes"])
+        return "\n".join(lines)
     missing_tools = decision.get("missing_required_tools")
     reason = decision.get("market_reason")
     if reason:
@@ -321,6 +328,9 @@ def build_backend_execution_report(
             "phase":"任务已跨交易阶段",
             "upstream":"行情上游没有可核验报价",
             "non_trading":"非已知交易日，实时行情不可用",
+            "pre_open":"盘前历史资料仅供研究",
+            "calendar_unknown":"交易日历未确认",
+            "server_day":"行情服务器日期缺失或不匹配",
             "watch_changed":"自选清单已变化",
             "incomplete":"行情覆盖不完整",
         }

@@ -10,7 +10,8 @@ const text: Record<string,string> = {
   required_tools:'补查必需工具', self_select:'自选一致性检查', trade:'交易一致性检查',
   ready:'就绪', pending:'等待中', stale:'已过期', revised:'已修订', failed:'预处理失败',
   partial:'部分可用', unavailable:'无可用来源', interrupted:'服务重启中断',
-  historical:'非已知交易日，仅作历史研究', task:'任务', news:'资讯', phase:'交易阶段', market:'行情', research:'研究快照',
+  before_frame:'重采前', after_frame:'重采后', after_fetch:'补采后',
+  historical:'已收盘数据，仅供研究', task:'任务', news:'资讯', phase:'交易阶段', market:'行情', research:'研究快照',
 }
 export function evidenceLabel(value?:string|null) { return value ? text[value] ?? value : '—' }
 
@@ -27,6 +28,9 @@ export function remaining(seconds?:Record<string,number>) {
 export function validationMessage(missing:string[], reason?:string|null) {
   const issues: Record<string,string> = {
     expired:'行情已采集，决策或复核时已过期',
+    pre_open:'盘前未取得可核验实时行情',
+    server_day:'行情服务器日期与本交易日不符或无法确认',
+    calendar_unknown:'本地交易日历未确认',
     upstream:'行情上游未返回可核验报价',
     incomplete:'行情覆盖不完整',
     non_trading:'非已知交易日，实时行情不可用',
@@ -39,3 +43,20 @@ export function validationMessage(missing:string[], reason?:string|null) {
     parts.push((issues[reason ?? ''] ?? '行情核验未通过')+'（gotdx_overview）')
   return (parts.length ? parts.join('、')+'，':'')+'本轮数据核验未通过。'
 }
+
+const analysis: Record<string,string> = {
+  completed:'分析完成', degraded:'数据降级', expired:'证据过期', blocked:'计划已拦截',
+}
+const phases: Record<string,string> = {
+  pre:'盘前', auction:'集合竞价', morning:'上午交易', lunch:'午休', afternoon:'下午交易',
+  closed:'盘后', non_trading:'非交易日', unknown:'日历未确认',
+}
+const diagnostics: Record<string,string> = {
+  overview:'自选行情', indices:'指数', match:'日期一致', mismatch:'日期不符', invalid:'日期无效', missing:'缺失',
+  date:'日期未通过', invalid_code:'无效代码', prev_close:'昨收无效', clock:'时间异常', price:'价格异常',
+  malformed:'格式异常', request:'请求异常', heartbeat_failed:'心跳失败', empty_heartbeat:'心跳为空',
+  invalid_heartbeat:'心跳无效', busy:'网关繁忙',
+}
+export const analysisLabel = (key:string) => analysis[key] ?? '分析状态待确认'
+export const sessionLabel = (key?:string|null) => phases[key ?? ''] ?? '时段未确认'
+export const diagnosticLabel = (key:string) => diagnostics[key] ?? key

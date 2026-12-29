@@ -105,6 +105,23 @@ func (g *gateway) auction(ctx context.Context, m uint8, code string) ([]proto.Au
 	}
 	return data, "undated"
 }
+
+// Record the upstream day or a bounded diagnostic. Never substitute the local date.
+func (g *gateway) attachServerDay(result obj) {
+	h, err := g.heartbeat()
+	switch {
+	case err != nil:
+		result["day_error"] = "heartbeat_failed"
+	case h == nil:
+		result["day_error"] = "empty_heartbeat"
+	case h.Date == 0:
+		result["server_day"] = h.Date
+		result["day_error"] = "invalid_heartbeat"
+	default:
+		result["server_day"] = h.Date
+	}
+}
+
 func (g *gateway) overview(ctx context.Context, codes []string, auction bool) (obj, error) {
 	if len(codes) == 0 || len(codes) > 50 {
 		return nil, errors.New("batch size")
@@ -185,10 +202,10 @@ func (g *gateway) overview(ctx context.Context, codes []string, auction bool) (o
 	workers.Wait()
 	result := obj{"items": items}
 	if g.acquire(ctx) {
-		if h, err := g.heartbeat(); err == nil && h != nil {
-			result["server_day"] = h.Date
-		}
+		g.attachServerDay(result)
 		g.release()
+	} else {
+		result["day_error"] = "busy"
 	}
 	return result, nil
 }
@@ -517,9 +534,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			indices[i.code] = obj{"price": q.Close, "prev_close": q.PreClose, "clock": q.ServerTime, "up": q.UpCount, "down": q.DownCount}
 		}
 		result = obj{"indices": indices}
-		if h, err := g.heartbeat(); err == nil && h != nil {
-			result["server_day"] = h.Date
-		}
+		g.attachServerDay(result)
 	case "/v1/overview":
 		result, err = g.overview(ctx, strings.Split(q.Get("symbols"), ","), q.Get("auction") == "1")
 		if err == nil && q.Get("minutes") == "1" {

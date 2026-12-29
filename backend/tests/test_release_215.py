@@ -151,7 +151,7 @@ def test_same_size_multitool(prev, news, screen):
 
 
 def make_budget(limit=111411):
-    b = Budget(Options(tokens=5000000))
+    b = Budget(Options(tokens=5000000, max_age=300))
     b.prompt_limit = limit
     return b
 
@@ -574,7 +574,7 @@ def test_retry_yields_to_inflight_batch_without_extending_deadline(monkeypatch):
 
     worker = NewsPreparationService()
     settings = SimpleNamespace(cls_api_base_url="test")
-    options = Options()
+    options = Options(max_age=300)
     monkeypatch.setattr(worker, "_profile_for", lambda db: (settings, options))
     due = datetime(2026, 12, 27, 4, tzinfo=timezone.utc)
     end = due + timedelta(minutes=20)

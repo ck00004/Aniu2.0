@@ -44,7 +44,7 @@ def setup(now=NOW):
         jin10_api_base_url="https://j.invalid",
         cls_api_base_url="https://c.invalid",
         run_type="trade",
-        research={"seconds": 1800, "tokens": 5000000},
+        research={"seconds": 1800, "tokens": 5000000, "max_age": 300},
         schedule_id=23,
     )
     worker = NewsPreparationService()
@@ -482,6 +482,7 @@ def test_run_body_never_replays_old_plan(api, monkeypatch, when):
         aniu_service, "_prefetch_analysis_context", lambda **kw: (None, None)
     )
     rid, settings = aniu_service._prepare_run("manual", None, "analysis")
+    settings["research"]["max_age"] = 300  # 2.1.7 replay
 
     def collect(self, *a, live_only=False, **kw):
         self.snapshot.update(

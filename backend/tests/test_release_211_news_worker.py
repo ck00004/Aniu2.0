@@ -15,7 +15,7 @@ def test_worker_prepares_two_lanes_once_then_consumes_without_new_requests(api, 
     now=datetime.now(SHANGHAI_TZ)
     settings=SimpleNamespace(jin10_api_base_url="https://jin.invalid",cls_api_base_url="https://cls.invalid",
         llm_base_url="https://llm.invalid",llm_api_key="synthetic",llm_model="sample",prompt_templates={})
-    opts=Options(); worker=NewsPreparationService()
+    opts=Options(max_age=300); worker=NewsPreparationService()
     for svc in (news.jin10_news_service,news.cls_news_service):
         monkeypatch.setattr(svc,"fetch_news_items",Mock(return_value=([{"source_id":"1","time":"08:00:00","title":"样例","content":"样例"}],{"ok":True,"has_more":False})))
     def fake(**kwargs):

@@ -50,6 +50,7 @@ export interface BackendExecutionReportViewModel {
   missingRequiredTools: string[]
   blockReasons?: string[]
   marketReason?: string | null
+  analysis?: {status:string, phase:string, notes:string[], noAction:boolean}
   dataValidationPassed: boolean
 }
 

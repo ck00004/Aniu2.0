@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from time import monotonic
 
 from ..runs import revisions
-from . import watch_review
+from . import research_status, watch_review
 from .news_preparation import missing_meta
 from .team import _phase, market_reason
 
@@ -109,49 +109,70 @@ class EvidenceCycle:
         self.event("start")
         self.background = []
         self.review_times = []
+        self.main_times = []
+        self.audit["news_checks"] = []
         self.audit["waits"] = []
 
     def load_review_times(self):
-        if not self.options.collaborate or not getattr(
-            self.team.settings, "llm_model", None
-        ):
+        if not getattr(self.settings, "llm_model", None):
             return
-        from sqlalchemy import func, select
-
+        from sqlalchemy import select, func
         from app.db.database import session_scope
-        from app.db.models import ResearchRecord
+        from app.db.models import ResearchRecord as R
 
-        # Limit the scan before filtering by prompt/profile. Do not load full records.
-        recent = (
+        # Read only timing counters. A TTL upgrade may use the previous
+        # profile's durations, never its evidence or decisions.
+        allowed = {self.team.profile}
+        if self.ttl == 600:
+            allowed.add(self.team.profile_for(300))
+        stmt = (
             select(
-                ResearchRecord.profile,
-                ResearchRecord.model,
-                func.json_extract(
-                    ResearchRecord.payload, "$.usage.stages.review.ms"
-                ).label("ms"),
+                R.profile,
+                R.model,
+                func.json_extract(R.payload, "$.usage.stages.review.ms"),
+                func.json_extract(R.payload, "$.usage.stages.strategy.ms"),
             )
-            .order_by(ResearchRecord.run_id.desc())
+            .order_by(R.run_id.desc())
             .limit(20)
-            .subquery()
         )
         with session_scope() as db:
-            values = db.scalars(
-                select(recent.c.ms)
-                .where(
-                    recent.c.profile == self.team.profile,
-                    recent.c.model == self.team.settings.llm_model,
-                    recent.c.ms > 0,
-                )
-                .limit(5)
+            for profile, model, review, main in db.execute(stmt):
+                if profile not in allowed or model != self.settings.llm_model:
+                    continue
+                for values, value in (
+                    (self.review_times, review),
+                    (self.main_times, main),
+                ):
+                    if len(values) < 5 and type(value) in (int, float) and value > 0:
+                        values.append(value / 1000)
+
+    def news_reserve(self):
+        # Cover the full sequence of main calls, not just the preceding tool turn.
+        measured = max(self.main_times, default=0)
+        required = max(self.reserve(), min(90, self.ttl / 3), measured * 1.1 + 5)
+        if self.retired:
+            required += self.review_reserve()
+        return round(min(self.ttl * 0.85, required), 2)
+
+    def check_news(self, stage):
+        left = self.window()["news"]
+        reserve = self.news_reserve()
+        valid = self.news_valid()
+        self.audit["news_checks"].append(
+            dict(
+                stage=stage,
+                seconds=round(left, 2),
+                reserve=reserve,
+                samples=len(self.main_times),
+                valid=valid,
             )
-            self.review_times = [
-                v / 1000 for v in values if isinstance(v, (int, float)) and v > 0
-            ]
+        )
+        return not valid or left <= reserve
 
     def review_reserve(self):
         if not self.options.collaborate or not self.team.snapshot.get("overview"):
             return 0
-        seconds = max(self.review_times, default=self.ttl / 2)
+        seconds = max(self.review_times, default=min(150, self.ttl / 2))
         # The forecast is advisory. One extreme outlier must not consume
         # the entire next decision window. Actual expiry is never extended.
         reserve = round(
@@ -271,17 +292,64 @@ class EvidenceCycle:
             self.settings, self.options, self.clock(), key=self.key
         )
 
+    def fetch(self, state, renew):
+        self.event("fetch", state)
+        old = self.meta
+        flags = self.worker.observation(self.key)
+        started = monotonic()
+        self.text, self.meta = self.worker.manual_or_cached(
+            self.settings,
+            self.options,
+            self.clock(),
+            self.team.emit,
+            key=self.key,
+            renew=renew,
+        )
+        self.audit["waits"].append(
+            dict(
+                kind="fetch",
+                ms=round((monotonic() - started) * 1000),
+                lock_wait_ms=self.meta.get("lock_wait_ms", 0),
+                **{
+                    **flags,
+                    "lock_busy": self.meta.get("lock_busy", flags["lock_busy"]),
+                },
+            )
+        )
+        self.inline = (
+            self.meta.get("preparation_id") is None
+            and self.meta["background_snapshot_state"] != "pending"
+        )
+        if self.meta is not old and self.inline:
+            self.audit["inline"] = True
+
+    def sync_news(self):
+        age = age_at(self.meta.get("background_cutoff"), self.clock())
+        if self.meta["background_snapshot_state"] == "ready" and not self.news_valid():
+            state = "stale" if age is None or not 0 <= age < self.ttl else "revised"
+            self.text = None
+            self.meta = dict(
+                missing_meta(
+                    self.settings,
+                    state,
+                    age=age,
+                    preparation_id=self.meta.get("preparation_id"),
+                ),
+                background_cutoff=self.meta.get("background_cutoff"),
+            )
+        if age is not None:
+            self.meta["background_age_seconds"] = round(age, 1)
+        self.record_news()
+        self.team.set_feeds(self.meta)
+
     def handover(self, client, research):
         """Spend slow work first. Read the formal batch again, then timestamp fresh live reads."""
         self.budget.check()
         self.event("research_done" if not self.retired else "renewing")
         initial = self.meta
+        fetched = False
         if self.managed:
-            target = (
-                self.reserve() + self.review_reserve()
-                if self.retired
-                else self.reserve()
-            )
+            target = self.news_reserve()
             if (
                 self.retired
                 and self.inline
@@ -311,10 +379,7 @@ class EvidenceCycle:
             left = self.window()
             # One incremental repair, including a missed producer after a restart.
             # Never shift an existing cutoff or create a second task budget.
-            renew = state != "pending" and (
-                left["news"] <= max(target, min(90, self.ttl / 3))
-                or not self.news_valid()
-            )
+            renew = self.check_news("before_frame") and state != "pending"
             if (
                 not self.inline
                 and (
@@ -324,58 +389,14 @@ class EvidenceCycle:
                 and (state == "pending" or renew)
                 and min(left["task"], left.get("phase", 9999)) > 30
             ):
-                self.event("fetch", state)
-                old = self.meta
-                flags = self.worker.observation(self.key)
-                started = monotonic()
-                self.text, self.meta = self.worker.manual_or_cached(
-                    self.settings,
-                    self.options,
-                    self.clock(),
-                    self.team.emit,
-                    key=self.key,
-                    renew=renew,
-                )
-                self.audit["waits"].append(
-                    dict(
-                        kind="fetch",
-                        ms=round((monotonic() - started) * 1000),
-                        lock_wait_ms=self.meta.get("lock_wait_ms", 0),
-                        **{
-                            **flags,
-                            "lock_busy": self.meta.get("lock_busy", flags["lock_busy"]),
-                        },
-                    )
-                )
-                self.inline = (
-                    self.meta.get("preparation_id") is None
-                    and self.meta["background_snapshot_state"] != "pending"
-                )
-                if self.meta is not old and self.inline:
-                    self.audit["inline"] = True
-            age = age_at(self.meta.get("background_cutoff"), self.clock())
-            if (
-                self.meta["background_snapshot_state"] == "ready"
-                and not self.news_valid()
-            ):
-                state = "stale" if age is None or not 0 <= age < self.ttl else "revised"
-                self.text = None
-                self.meta = dict(
-                    missing_meta(
-                        self.settings,
-                        state,
-                        age=age,
-                        preparation_id=self.meta.get("preparation_id"),
-                    ),
-                    background_cutoff=self.meta.get("background_cutoff"),
-                )
-            if age is not None:
-                self.meta["background_age_seconds"] = round(age, 1)
-            self.record_news()
-            self.team.set_feeds(self.meta)
+                self.fetch(state, renew)
+                fetched = True
+            self.sync_news()
         self.budget.check()
         report = self.team.snapshot.get("overview")
-        if report and market_reason(report) == "non_trading":
+        if report and (
+            report.get("research_only") or market_reason(report) == "non_trading"
+        ):
             self.event("historical")
         elif (self.retired and self.options.collaborate) or (
             report is not None
@@ -397,6 +418,23 @@ class EvidenceCycle:
             if updated is not None:
                 research = updated
         self.budget.check()
+        if self.managed:
+            short = self.check_news("after_frame")
+            # A live read can consume the remaining news window. Repair at
+            # most once per generation, with the original deadline and quota.
+            if (
+                short
+                and not fetched
+                and not self.inline
+                and (self.key or getattr(self.settings, "schedule_id", None) is None)
+                and min(self.budget.remaining(), self.window().get("phase", 9999)) > 30
+            ):
+                self.fetch(self.meta["background_snapshot_state"], True)
+                self.sync_news()
+                self.check_news("after_fetch")
+            elif not self.news_valid():
+                self.sync_news()
+            self.budget.check()
         if (
             self.retired
             and self.background
@@ -424,12 +462,6 @@ class EvidenceCycle:
         self.budget.check()
         left = self.window()
         report = self.team.snapshot.get("overview")
-        if (
-            report
-            and not report.get("complete")
-            and (decision or {}).get("market_reason") != "expired"
-        ):
-            return None
         if self.team.data.get("validation_issues") or (
             (decision or {}).get("review_block")
             and decision.get("market_reason") != "expired"
@@ -454,37 +486,58 @@ class EvidenceCycle:
             (decision or {}).get("tool_calls") or []
         ):
             return None
-        if self.managed and left["news"] <= 0:
+        calls = (decision or {}).get("tool_calls") or []
+        actions = any(
+            isinstance((c.get("result") or {}).get("planned_action"), dict)
+            for c in self.budget.context.audit + list(calls)
+        )
+        news_reason = None
+        if self.managed:
+            if left["news"] <= 0:
+                if (
+                    self.key
+                    and not self.inline
+                    and self.pickup()[1]["background_snapshot_state"] == "ready"
+                ):
+                    news_reason = "batch_ready"
+                elif self.meta.get("background_snapshot_state") in {"ready", "stale"}:
+                    news_reason = "news_expired"
+            elif final and not self.news_valid():
+                news_reason = "news_revised"
+            elif not final and left["news"] <= self.reserve() and not self.inline:
+                news_reason = "news_short"
+            if news_reason:
+                self.audit["news_signal"] = news_reason
+        # Final read-only reports never need to rerun just to manufacture an
+        # execution window. In pre-market research, do not replay even a draft.
+        analysis = getattr(self.settings, "run_type", None) == "analysis"
+        if (report or {}).get("research_only") or (analysis and final and not actions):
+            return None
+        if news_reason and (actions or not analysis or news_reason == "batch_ready"):
             if (
-                self.key
-                and not self.inline
-                and self.pickup()[1]["background_snapshot_state"] == "ready"
+                not report
+                or report.get("complete")
+                or (
+                    actions
+                    and market_reason(report)
+                    not in {
+                        "non_trading",
+                        "calendar_unknown",
+                        "watch_changed",
+                        "pre_open",
+                    }
+                )
             ):
-                return "batch_ready"
-            if (
-                self.meta.get("background_snapshot_state") == "ready"
-                and not self.inline
-            ):
-                return "news_expired"
-            # Missing news cannot mask an independently expiring market.
+                return news_reason
         if (
-            self.managed
-            and final
-            and left["news"] > 0
-            and not self.news_valid()
-            and not self.inline
+            report
+            and not report.get("complete")
+            and (decision or {}).get("market_reason") != "expired"
         ):
-            return "news_revised"
+            return None
         if left.get("market", 9999) <= 0 or left.get("research", 9999) <= 0:
             return "market_expired"
         margin = self.review_reserve()
-        actions = any(
-            isinstance((c.get("result") or {}).get("planned_action"), dict)
-            for c in (
-                self.budget.context.audit
-                + list((decision or {}).get("tool_calls") or [])
-            )
-        )
         if (
             margin
             and min(left["task"], left.get("phase", 9999)) > margin + self.reserve()
@@ -510,8 +563,6 @@ class EvidenceCycle:
                 or left.get("research", 9999) <= reserve
             ):
                 return "market_short"
-            if 0 < left.get("news", 9999) <= reserve and not self.inline:
-                return "news_short"
         return None
 
     def before_round(self, messages, responses):
@@ -606,7 +657,15 @@ class EvidenceCycle:
                 report, "超过有效期" if report.get("as_of") else "时间无法核验"
             )
             decision["market_reason"] = "phase" if left["phase"] <= 0 else code
-            if code in {"upstream", "non_trading", "watch_changed"}:
+            if report.get("research_only"):
+                issue = "本时段行情仅供研究，实时行情未通过核验（gotdx_overview）"
+            elif code in {
+                "upstream",
+                "non_trading",
+                "watch_changed",
+                "server_day",
+                "calendar_unknown",
+            }:
                 issue = "自选行情采集或清单核验未通过"
             decision["missing_required_tools"] = sorted(
                 set(decision.get("missing_required_tools") or []) | {"gotdx_overview"}
@@ -620,8 +679,8 @@ class EvidenceCycle:
             reasons.append(issue)
         if left.get("research", 1) <= 0:
             reasons.append("研究快照已过期，需重新核验")
+        state = (self.meta or {}).get("background_snapshot_state")
         if not fresh:
-            state = (self.meta or {}).get("background_snapshot_state")
             if state == "ready":
                 state = "stale" if left["news"] <= 0 else "revised"
             details = {
@@ -649,20 +708,28 @@ class EvidenceCycle:
         reasons = list(
             dict.fromkeys(r for r in reasons if r and r != review.get("summary"))
         )
-        decision["block_reasons"] = self.audit["block_reasons"] = reasons
-        issue = "。".join(reasons) or None
         plans = self.team.data.get("plans")
+        outcome = research_status.outcome(
+            self.team, decision, reasons=reasons, left=left, news_state=state
+        )
+        if outcome:
+            self.team.data["analysis_outcome"] = decision["analysis_outcome"] = outcome
+        decision["block_reasons"] = self.audit["block_reasons"] = (
+            reasons if plans else []
+        )
+        issue = "。".join(reasons) or None
         if issue and plans and independent:
             decision["review_block"] = self.team.data["blocked"] = (
                 decision.get("review_block") or issue
             )
             decision["plan_revisions"][-1]["status"] = "blocked"
         self.audit["eligible"] = bool(
-            not issue
+            not (self.team.snapshot.get("overview") or {}).get("research_only")
+            and not issue
             and not decision.get("review_block")
             and decision.get("data_validation_passed")
         )
-        if issue:
+        if issue and plans:
             self.audit["reason"] = issue
         if plans and self.audit["eligible"]:
             self.budget.deadline = min(
